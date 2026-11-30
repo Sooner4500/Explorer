@@ -7,14 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Planned (v0.2.0)
+- Built-in 2D video playback integration (`MP4`, `MKV`, `WebM`, `MOV`) via unified media pipeline.
+
+## [0.1.1] - 2026-11-30
+
 ### Added
 - Interactive CPU rectilinear 360° viewer (`3` / `Shift+3`) supporting Equirectangular (`GPano` XMP) and Dual-Fisheye (`.insp`, JPG/PNG dual-circle detection, plus per-file FOV/blend/yaw/swap lens sliders).
 - On-canvas `"Press 3 for 360° view"` prompt for likely 360° images, plus a preference to auto-open 360° stills when flipping.
 - Video folder flipping with ~10s `ffmpeg` preview still extraction (`0s` fallback for short clips) and `"Press V to launch video"` external player prompt (default `vlc` with Linux `xdg-open` fallback).
 - `Start maximized` preference (enabled by default), `Enter` fullscreen toggle, and `Backspace` / unzoomed double-click to close the window cleanly.
-
-### Planned (v0.2.0)
-- Built-in 2D video playback integration (`MP4`, `MKV`, `WebM`, `MOV`) via unified media pipeline.
 
 ## [0.1.0] - 2026-11-30
 
