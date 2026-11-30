@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Planned (v0.2.0)
 - Built-in 2D video playback integration (`MP4`, `MKV`, `WebM`, `MOV`) via unified media pipeline.
 
+## [0.1.2] - 2026-11-30
+
+### Fixed
+- Re-assert `ViewportCommand::Maximized(true)` during the initial mapped frames in [`ViewAlphaApp::ensure_startup_maximized`](src/app.rs) so **Start maximized** works reliably on X11 window managers such as KDE Plasma / KWin (e.g., Kubuntu 20.04) where `eframe` maps the root window after creation.
+
 ## [0.1.1] - 2026-11-30
 
 ### Added
