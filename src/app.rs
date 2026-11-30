@@ -1,23 +1,46 @@
-use crate::folder::{FolderIndex, SUPPORTED_IMAGE_EXTENSIONS, step_index};
+use crate::folder::{
+    FolderIndex, SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS, step_index,
+};
 use crate::history::ViewHistory;
 use crate::media::{DecodeManager, DecodedMedia, MediaContent, rotate_color_image};
-use crate::state::{AppState, GreyShade, ScaleFilter, SortOrder, WrapBehavior};
+use crate::pano::{self, PanoCamera};
+use crate::state::{
+    AppState, DualFisheyeParams, GreyShade, ProjectionMode, ScaleFilter, SortOrder, WrapBehavior,
+};
 use crate::viewport;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Frame, Key, Order, PointerButton, Pos2, RichText, Sense,
-    TextureHandle, Vec2, ViewportCommand,
+    self, Align2, Color32, ColorImage, CornerRadius, Frame, Key, Order, PointerButton, Pos2,
+    RichText, Sense, Stroke, TextureHandle, Vec2, ViewportCommand,
 };
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
-struct ActiveTexture {
+struct ActiveMedia {
     path: PathBuf,
     media: DecodedMedia,
     applied_rotation: u8,
     filter: ScaleFilter,
-    texture: TextureHandle,
+    texture: Option<TextureHandle>,
+    rotated_static_cache: Option<(u8, ColorImage)>,
     anim_frame_idx: usize,
     anim_next_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PanoRenderKey {
+    path: PathBuf,
+    frame_idx: usize,
+    applied_rotation: u8,
+    mode: ProjectionMode,
+    dual_params: DualFisheyeParams,
+    yaw_bits: u32,
+    pitch_bits: u32,
+    fov_bits: u32,
+    out_size: [usize; 2],
+    is_half_res: bool,
 }
 
 pub struct ViewAlphaApp {
@@ -27,15 +50,22 @@ pub struct ViewAlphaApp {
     history: ViewHistory,
     decoder: DecodeManager,
     active_path: Option<PathBuf>,
-    active_texture: Option<ActiveTexture>,
+    active_media: Option<ActiveMedia>,
     loading_since: Option<Instant>,
     error_message: Option<String>,
     zoom: f32,
     pan: Vec2,
+    pano_camera: PanoCamera,
+    pano_last_render: Option<PanoRenderKey>,
+    pano_needs_refine: bool,
+    pano_last_interaction: Instant,
+    pano_interacting_this_frame: bool,
+    launch_notice: Option<(String, Instant)>,
     is_fullscreen: bool,
     show_overlay: bool,
     last_title: String,
     last_canvas_max_px: u32,
+    last_canvas_size_px: [u32; 2],
 }
 
 impl ViewAlphaApp {
@@ -53,15 +83,22 @@ impl ViewAlphaApp {
             history: ViewHistory::default(),
             decoder,
             active_path: None,
-            active_texture: None,
+            active_media: None,
             loading_since: None,
             error_message: None,
             zoom: 1.0,
             pan: Vec2::ZERO,
+            pano_camera: PanoCamera::default(),
+            pano_last_render: None,
+            pano_needs_refine: false,
+            pano_last_interaction: Instant::now(),
+            pano_interacting_this_frame: false,
+            launch_notice: None,
             is_fullscreen: false,
             show_overlay: false,
             last_title: String::new(),
             last_canvas_max_px: 1600,
+            last_canvas_size_px: [1280, 800],
         };
 
         if let Some(target) = initial_target {
@@ -73,17 +110,21 @@ impl ViewAlphaApp {
 
     fn open_target(&mut self, target: &Path, record_history: bool) {
         if target.is_dir() {
-            match FolderIndex::scan(target, self.state.settings.sort_order) {
+            match FolderIndex::scan(
+                target,
+                self.state.settings.sort_order,
+                self.state.settings.include_videos_in_folder,
+            ) {
                 Ok(index) => {
                     self.folder = index;
                     if let Some(first) = self.folder.entries.first().cloned() {
                         self.open_image_with_current_folder(first, record_history);
                     } else {
                         self.active_path = None;
-                        self.active_texture = None;
+                        self.active_media = None;
                         self.loading_since = None;
                         self.error_message =
-                            Some(format!("No supported images found in {}", target.display()));
+                            Some(format!("No supported media found in {}", target.display()));
                     }
                 }
                 Err(err) => {
@@ -94,7 +135,7 @@ impl ViewAlphaApp {
             return;
         }
 
-        if let Some(parent) = target.parent()
+        if let Some(parent) = parent_dir_for_target(target)
             && parent != self.folder.dir
         {
             self.rescan_folder(parent);
@@ -103,12 +144,16 @@ impl ViewAlphaApp {
     }
 
     fn rescan_folder(&mut self, dir: &Path) {
-        self.folder = FolderIndex::scan(dir, self.state.settings.sort_order)
-            .unwrap_or_else(|_| FolderIndex::empty(dir.to_path_buf()));
+        self.folder = FolderIndex::scan(
+            dir,
+            self.state.settings.sort_order,
+            self.state.settings.include_videos_in_folder,
+        )
+        .unwrap_or_else(|_| FolderIndex::empty(dir.to_path_buf()));
     }
 
     fn open_image_with_current_folder(&mut self, path: PathBuf, record_history: bool) {
-        if let Some(parent) = path.parent()
+        if let Some(parent) = parent_dir_for_target(&path)
             && self.folder.dir != parent
         {
             self.rescan_folder(parent);
@@ -122,6 +167,9 @@ impl ViewAlphaApp {
         self.error_message = None;
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
+        self.pano_camera.reset();
+        self.pano_last_render = None;
+        self.pano_needs_refine = false;
 
         let neighbors = self.neighbor_paths(&path);
         let svg_dim = self.last_canvas_max_px.max(1600);
@@ -132,7 +180,7 @@ impl ViewAlphaApp {
             self.install_decoded_media_with_ctx(&ctx, path.clone(), cached);
             self.decoder.request(&path, &neighbors, svg_dim);
         } else {
-            self.active_texture = None;
+            self.active_media = None;
             self.loading_since = Some(Instant::now());
             self.decoder.request(&path, &neighbors, svg_dim);
         }
@@ -157,7 +205,7 @@ impl ViewAlphaApp {
         let Some(active) = self.active_path.clone() else {
             return;
         };
-        if let Some(parent) = active.parent()
+        if let Some(parent) = parent_dir_for_target(&active)
             && self.folder.dir != parent
         {
             self.rescan_folder(parent);
@@ -198,10 +246,19 @@ impl ViewAlphaApp {
         };
         let new_rot = self.state.rotate_by(&path, delta_quarter_turns);
         let _ = self.state.save_default();
+        let in_360 = self.current_projection().is_360();
 
-        if let Some(active) = self.active_texture.as_mut()
-            && active.path == path
-        {
+        let Some(active) = self.active_media.as_mut() else {
+            return;
+        };
+        if active.path != path {
+            return;
+        }
+        active.applied_rotation = new_rot;
+        active.rotated_static_cache = None;
+        self.pano_last_render = None;
+
+        if !in_360 {
             Self::upload_active_frame(
                 active,
                 &self.egui_ctx,
@@ -213,6 +270,156 @@ impl ViewAlphaApp {
         }
     }
 
+    fn effective_projection_for(&self, active: &ActiveMedia) -> ProjectionMode {
+        if active.texture.is_none() {
+            return ProjectionMode::Flat2D;
+        }
+        if let Some(override_mode) = self.state.projection_override_for(&active.path) {
+            return override_mode;
+        }
+        if !active.media.is_video
+            && self.state.settings.auto_enter_360
+            && let Some(detected) = active.media.detected_pano
+        {
+            return detected.kind.into_projection();
+        }
+        ProjectionMode::Flat2D
+    }
+
+    fn current_projection(&self) -> ProjectionMode {
+        self.active_media
+            .as_ref()
+            .map_or(ProjectionMode::Flat2D, |a| self.effective_projection_for(a))
+    }
+
+    fn set_active_projection(&mut self, target: ProjectionMode) {
+        let Some(active) = self.active_media.as_ref() else {
+            return;
+        };
+        if active.texture.is_none() {
+            return;
+        }
+        let path = active.path.clone();
+        let auto_default = if !active.media.is_video && self.state.settings.auto_enter_360 {
+            active.media.detected_pano.map(|d| d.kind.into_projection())
+        } else {
+            None
+        }
+        .unwrap_or(ProjectionMode::Flat2D);
+
+        if target == auto_default {
+            self.state.set_projection_override(&path, None);
+        } else {
+            self.state.set_projection_override(&path, Some(target));
+        }
+        let _ = self.state.save_default();
+
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+        self.pano_camera.reset();
+        self.pano_last_render = None;
+        self.pano_needs_refine = false;
+
+        if !target.is_360()
+            && let Some(active_mut) = self.active_media.as_mut()
+        {
+            let rot = active_mut.applied_rotation;
+            Self::upload_active_frame(
+                active_mut,
+                &self.egui_ctx,
+                rot,
+                self.state.settings.scale_filter,
+            );
+        }
+    }
+
+    fn toggle_360_view(&mut self) {
+        let Some(active) = self.active_media.as_ref() else {
+            return;
+        };
+        if active.texture.is_none() {
+            return;
+        }
+        let current = self.effective_projection_for(active);
+        let next = if current.is_360() {
+            ProjectionMode::Flat2D
+        } else {
+            active
+                .media
+                .detected_pano
+                .map(|d| d.kind.into_projection())
+                .unwrap_or(ProjectionMode::Equirectangular)
+        };
+        self.set_active_projection(next);
+    }
+
+    fn cycle_projection_mode(&mut self) {
+        let current = self.current_projection();
+        let next = match current {
+            ProjectionMode::Flat2D => ProjectionMode::Equirectangular,
+            ProjectionMode::Equirectangular => ProjectionMode::DualFisheye,
+            ProjectionMode::DualFisheye => ProjectionMode::Flat2D,
+        };
+        self.set_active_projection(next);
+    }
+
+    fn launch_active_video(&mut self) {
+        let Some(active) = self.active_media.as_ref() else {
+            return;
+        };
+        if !active.media.is_video {
+            return;
+        }
+        let path = active.path.clone();
+        let configured = self.state.settings.external_video_player.trim().to_owned();
+        let cmd_str = if configured.is_empty() {
+            "vlc".to_owned()
+        } else {
+            configured
+        };
+
+        let mut parts = cmd_str.split_whitespace();
+        let Some(program) = parts.next() else {
+            return;
+        };
+        let extra_args: Vec<&str> = parts.collect();
+
+        match spawn_detached(program, &extra_args, &path) {
+            Ok(()) => {
+                self.set_launch_notice(format!("Launched in {program}"));
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    && cfg!(target_os = "linux")
+                    && program == "vlc" =>
+            {
+                match spawn_detached("xdg-open", &[], &path) {
+                    Ok(()) => {
+                        self.set_launch_notice("vlc not found — opened with xdg-open".to_owned());
+                    }
+                    Err(_) => {
+                        self.set_launch_notice(
+                            "Could not launch 'vlc' (not found — configure Video Player in Settings)"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.set_launch_notice(format!(
+                    "Player '{program}' not found — update Video Player in Settings"
+                ));
+            }
+            Err(err) => {
+                self.set_launch_notice(format!("Failed to launch '{program}': {err}"));
+            }
+        }
+    }
+
+    fn set_launch_notice(&mut self, msg: String) {
+        self.launch_notice = Some((msg, Instant::now()));
+    }
+
     fn install_decoded_media_with_ctx(
         &mut self,
         ctx: &egui::Context,
@@ -221,49 +428,130 @@ impl ViewAlphaApp {
     ) {
         let rot = self.state.rotation_for(&path);
         let filter = self.state.settings.scale_filter;
-        let first_rotated = rotate_color_image(decoded.content.first_frame(), rot);
-        let texture = ctx.load_texture(
-            format!("viewalpha:{}", path.display()),
-            first_rotated,
-            filter.texture_options(),
-        );
+        let texture = decoded.content.first_frame().map(|first| {
+            let rotated = rotate_color_image(first, rot);
+            ctx.load_texture(
+                format!("viewalpha:{}", path.display()),
+                rotated,
+                filter.texture_options(),
+            )
+        });
         let next_delay = match &*decoded.content {
             MediaContent::Animated { frames } => frames[0].delay,
-            MediaContent::Static(_) => Duration::from_secs(3600),
+            MediaContent::Static(_) | MediaContent::VideoPreview { .. } => {
+                Duration::from_secs(3600)
+            }
         };
-        self.active_texture = Some(ActiveTexture {
+        self.active_media = Some(ActiveMedia {
             path,
             media: decoded,
             applied_rotation: rot,
             filter,
             texture,
+            rotated_static_cache: None,
             anim_frame_idx: 0,
             anim_next_at: Instant::now() + next_delay,
         });
+        self.pano_camera.reset();
+        self.pano_last_render = None;
+        self.pano_needs_refine = false;
         self.loading_since = None;
         self.error_message = None;
     }
 
     fn upload_active_frame(
-        active: &mut ActiveTexture,
+        active: &mut ActiveMedia,
         ctx: &egui::Context,
         rotation: u8,
         filter: ScaleFilter,
     ) {
-        let base_frame = match &*active.media.content {
-            MediaContent::Static(img) => img,
-            MediaContent::Animated { frames } => {
-                &frames[active.anim_frame_idx.min(frames.len() - 1)].image
-            }
+        let Some(base_frame) = frame_at(&active.media.content, active.anim_frame_idx) else {
+            active.texture = None;
+            return;
         };
         let rotated = rotate_color_image(base_frame, rotation);
-        active.texture = ctx.load_texture(
+        active.texture = Some(ctx.load_texture(
             format!("viewalpha:{}", active.path.display()),
             rotated,
             filter.texture_options(),
-        );
+        ));
         active.applied_rotation = rotation;
         active.filter = filter;
+    }
+
+    fn sync_pano_texture(&mut self, ctx: &egui::Context) {
+        let mode = self.current_projection();
+        if !mode.is_360() {
+            if self.pano_last_render.take().is_some()
+                && let Some(active) = self.active_media.as_mut()
+            {
+                let rot = active.applied_rotation;
+                Self::upload_active_frame(active, ctx, rot, self.state.settings.scale_filter);
+            }
+            return;
+        }
+
+        let Some(active) = self.active_media.as_mut() else {
+            return;
+        };
+        let dual_params = self.state.dual_fisheye_for(&active.path);
+
+        let full_size = pano_target_size(self.last_canvas_size_px, false);
+        let half_size = pano_target_size(self.last_canvas_size_px, true);
+
+        let use_half = if self.pano_interacting_this_frame {
+            self.pano_needs_refine = true;
+            self.pano_last_interaction = Instant::now();
+            true
+        } else if self.pano_needs_refine {
+            if self.pano_last_interaction.elapsed() >= Duration::from_millis(90) {
+                self.pano_needs_refine = false;
+                false
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(95));
+                true
+            }
+        } else {
+            false
+        };
+
+        let out_size = if use_half { half_size } else { full_size };
+        let key = PanoRenderKey {
+            path: active.path.clone(),
+            frame_idx: active.anim_frame_idx,
+            applied_rotation: active.applied_rotation,
+            mode,
+            dual_params,
+            yaw_bits: self.pano_camera.yaw_rad.to_bits(),
+            pitch_bits: self.pano_camera.pitch_rad.to_bits(),
+            fov_bits: self.pano_camera.fov_deg.to_bits(),
+            out_size,
+            is_half_res: use_half,
+        };
+
+        if self.pano_last_render.as_ref() == Some(&key) {
+            return;
+        }
+
+        let filter = self.state.settings.scale_filter;
+        let rendered = {
+            let Some(src) = active.source_for_projection() else {
+                return;
+            };
+            pano::render_pano_view(src, mode, self.pano_camera, dual_params, out_size)
+        };
+
+        if let Some(tex) = active.texture.as_mut() {
+            tex.set(rendered, filter.texture_options());
+        } else {
+            active.texture = Some(ctx.load_texture(
+                format!("viewalpha:{}", active.path.display()),
+                rendered,
+                filter.texture_options(),
+            ));
+        }
+        active.filter = filter;
+        self.pano_last_render = Some(key);
     }
 
     fn poll_decoder_and_animations(&mut self, ctx: &egui::Context) {
@@ -279,7 +567,7 @@ impl ViewAlphaApp {
                         self.install_decoded_media_with_ctx(ctx, msg.path, decoded);
                     }
                     Err(err) => {
-                        self.active_texture = None;
+                        self.active_media = None;
                         self.loading_since = None;
                         self.error_message = Some(err);
                     }
@@ -287,13 +575,11 @@ impl ViewAlphaApp {
             }
         }
 
-        // If active path was already cached when open_image ran before we had ctx,
-        // or if an SVG needs crisper rasterization after window growth, handle it here.
         if let Some(active_path) = self.active_path.clone() {
             let needs_initial_install = self
-                .active_texture
+                .active_media
                 .as_ref()
-                .is_none_or(|tex| tex.path != active_path)
+                .is_none_or(|media| media.path != active_path)
                 && self.loading_since.is_none()
                 && self.error_message.is_none();
 
@@ -302,7 +588,7 @@ impl ViewAlphaApp {
                 if let Some(cached) = self.decoder.get_cached(&active_path, svg_dim) {
                     self.install_decoded_media_with_ctx(ctx, active_path, cached);
                 }
-            } else if let Some(active) = self.active_texture.as_ref()
+            } else if let Some(active) = self.active_media.as_ref()
                 && let Some(rendered_dim) = active.media.svg_render_dim
             {
                 let desired = self.last_canvas_max_px.clamp(1600, 4096);
@@ -313,19 +599,25 @@ impl ViewAlphaApp {
             }
         }
 
-        // Advance animated GIF/WebP/APNG/JXL frame if due.
-        if let Some(active) = self.active_texture.as_mut()
+        let in_360 = self.current_projection().is_360();
+        if let Some(active) = self.active_media.as_mut()
             && let MediaContent::Animated { frames } = &*active.media.content
             && frames.len() > 1
         {
             let now = Instant::now();
             if now >= active.anim_next_at {
                 active.anim_frame_idx = (active.anim_frame_idx + 1) % frames.len();
-                let frame = &frames[active.anim_frame_idx];
-                let rotated = rotate_color_image(&frame.image, active.applied_rotation);
-                active.texture.set(rotated, active.filter.texture_options());
-                active.anim_next_at = now + frame.delay;
-                ctx.request_repaint_after(frame.delay);
+                active.rotated_static_cache = None;
+                let delay = frames[active.anim_frame_idx].delay;
+                if !in_360 {
+                    let frame = &frames[active.anim_frame_idx];
+                    let rotated = rotate_color_image(&frame.image, active.applied_rotation);
+                    if let Some(tex) = active.texture.as_mut() {
+                        tex.set(rotated, active.filter.texture_options());
+                    }
+                }
+                active.anim_next_at = now + delay;
+                ctx.request_repaint_after(delay);
             } else {
                 ctx.request_repaint_after(active.anim_next_at.saturating_duration_since(now));
             }
@@ -333,8 +625,15 @@ impl ViewAlphaApp {
     }
 
     fn pick_file_dialog(&mut self) {
+        let mut all_media: Vec<&str> =
+            Vec::with_capacity(SUPPORTED_IMAGE_EXTENSIONS.len() + SUPPORTED_VIDEO_EXTENSIONS.len());
+        all_media.extend_from_slice(SUPPORTED_IMAGE_EXTENSIONS);
+        all_media.extend_from_slice(SUPPORTED_VIDEO_EXTENSIONS);
+
         let picked = rfd::FileDialog::new()
+            .add_filter("Supported Media", &all_media)
             .add_filter("Supported Images", SUPPORTED_IMAGE_EXTENSIONS)
+            .add_filter("Videos", SUPPORTED_VIDEO_EXTENSIONS)
             .add_filter("All Files", &["*"])
             .pick_file();
         if let Some(path) = picked {
@@ -407,7 +706,10 @@ impl ViewAlphaApp {
             esc,
             open_file,
             toggle_overlay,
-            reset_zoom,
+            reset_view,
+            toggle_360,
+            cycle_360,
+            launch_video,
         ) = ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
             let shift = i.modifiers.shift;
@@ -423,6 +725,9 @@ impl ViewAlphaApp {
                 i.key_pressed(Key::O),
                 i.key_pressed(Key::I) || i.key_pressed(Key::Comma) || i.key_pressed(Key::S),
                 i.key_pressed(Key::Num0),
+                i.key_pressed(Key::Num3) && !shift && !cmd,
+                i.key_pressed(Key::Num3) && shift && !cmd,
+                i.key_pressed(Key::V) && !shift && !cmd,
             )
         });
 
@@ -457,10 +762,123 @@ impl ViewAlphaApp {
         } else if rotate_ccw {
             self.rotate_active(-1);
         }
-        if reset_zoom {
-            self.zoom = 1.0;
-            self.pan = Vec2::ZERO;
+        if toggle_360 {
+            self.toggle_360_view();
+        } else if cycle_360 {
+            self.cycle_projection_mode();
         }
+        if launch_video {
+            self.launch_active_video();
+        }
+        if reset_view {
+            if self.current_projection().is_360() {
+                self.pano_camera.reset();
+            } else {
+                self.zoom = 1.0;
+                self.pan = Vec2::ZERO;
+            }
+        }
+    }
+
+    fn draw_canvas_pills(&mut self, ctx: &egui::Context) {
+        let Some(active) = self.active_media.as_ref() else {
+            return;
+        };
+        let is_video = active.media.is_video;
+        let has_texture = active.texture.is_some();
+        let has_likely_360 = active.media.detected_pano.is_some();
+        let mode = self.effective_projection_for(active);
+
+        let show_video_pill = is_video;
+        let show_360_pill = has_texture && (mode.is_360() || has_likely_360);
+        if !show_video_pill && !show_360_pill {
+            return;
+        }
+
+        let mut want_launch_video = false;
+        let mut want_toggle_360 = false;
+
+        egui::Area::new(egui::Id::unique("viewalpha_canvas_pills"))
+            .anchor(Align2::CENTER_BOTTOM, egui::vec2(0.0, -20.0))
+            .order(Order::Middle)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(Color32::from_black_alpha(180))
+                    .stroke(Stroke::new(1.0, Color32::from_white_alpha(45)))
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if show_video_pill {
+                                let btn = egui::Button::new(
+                                    RichText::new("Press V to launch video")
+                                        .color(Color32::WHITE)
+                                        .size(13.5),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE);
+                                if ui.add(btn).clicked() {
+                                    want_launch_video = true;
+                                }
+                            }
+                            if show_video_pill && show_360_pill {
+                                ui.label(RichText::new("·").color(Color32::GRAY));
+                            }
+                            if show_360_pill {
+                                let label = if mode.is_360() {
+                                    "360° view · Drag to look · Wheel zoom · Press 3 for 2D"
+                                } else if is_video {
+                                    "Press 3 for 360° preview"
+                                } else {
+                                    "Press 3 for 360° view"
+                                };
+                                let btn = egui::Button::new(
+                                    RichText::new(label).color(Color32::WHITE).size(13.5),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE);
+                                if ui.add(btn).clicked() {
+                                    want_toggle_360 = true;
+                                }
+                            }
+                        });
+                    });
+            });
+
+        if want_launch_video {
+            self.launch_active_video();
+        }
+        if want_toggle_360 {
+            self.toggle_360_view();
+        }
+    }
+
+    fn draw_launch_notice(&mut self, ctx: &egui::Context) {
+        let Some((msg, at)) = self.launch_notice.as_ref() else {
+            return;
+        };
+        let elapsed = at.elapsed();
+        if elapsed >= Duration::from_secs(4) {
+            self.launch_notice = None;
+            return;
+        }
+        let remaining = Duration::from_secs(4).saturating_sub(elapsed);
+        ctx.request_repaint_after(remaining);
+
+        let text = msg.clone();
+        egui::Area::new(egui::Id::unique("viewalpha_launch_notice"))
+            .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 16.0))
+            .order(Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(Color32::from_black_alpha(195))
+                    .stroke(Stroke::new(1.0, Color32::from_white_alpha(50)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(text).color(Color32::WHITE).size(13.0));
+                    });
+            });
     }
 
     fn draw_overlay(&mut self, ctx: &egui::Context) {
@@ -470,7 +888,33 @@ impl ViewAlphaApp {
 
         let mut open = self.show_overlay;
         let mut sort_changed = false;
+        let mut include_videos_changed = false;
         let mut settings_changed = false;
+        let mut selected_projection: Option<ProjectionMode> = None;
+        let mut updated_dual_params: Option<(PathBuf, DualFisheyeParams)> = None;
+        let mut want_launch_video = false;
+
+        let active_snapshot = self.active_media.as_ref().map(|a| {
+            let eff = self.effective_projection_for(a);
+            let dual = self.state.dual_fisheye_for(&a.path);
+            let dims = a
+                .media
+                .content
+                .first_frame()
+                .map(|img| img.size)
+                .or_else(|| a.texture.as_ref().map(|t| t.size()));
+            (
+                a.path.clone(),
+                a.media.format_label.clone(),
+                a.media.is_video,
+                a.media.content.frame_count(),
+                a.applied_rotation,
+                a.texture.is_some(),
+                dims,
+                eff,
+                dual,
+            )
+        });
 
         egui::Window::new("ViewAlpha Settings & Info")
             .open(&mut open)
@@ -479,9 +923,20 @@ impl ViewAlphaApp {
             .anchor(Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0))
             .order(Order::Foreground)
             .show(ctx, |ui| {
-                ui.set_min_width(310.0);
+                ui.set_min_width(325.0);
 
-                if let Some(path) = &self.active_path {
+                if let Some((
+                    path,
+                    format_label,
+                    is_video,
+                    frames,
+                    applied_rot,
+                    has_texture,
+                    dims,
+                    eff_proj,
+                    mut dual_params,
+                )) = active_snapshot
+                {
                     let name = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -493,58 +948,113 @@ impl ViewAlphaApp {
                             .color(Color32::GRAY),
                     );
 
-                    if let Some(tex) = &self.active_texture {
-                        let [w, h] = tex.texture.size();
-                        let rot_deg = (tex.applied_rotation as u16) * 90;
-                        let frames = tex.media.content.frame_count();
+                    let rot_deg = (applied_rot as u16) * 90;
+                    if let Some([w, h]) = dims {
                         if frames > 1 {
                             ui.label(format!(
-                                "{w} × {h} px  ·  {} ({frames} frames)  ·  Rotated {rot_deg}°",
-                                tex.media.format_label
+                                "{w} × {h} px  ·  {format_label} ({frames} frames)  ·  Rotated {rot_deg}°"
                             ));
                         } else {
                             ui.label(format!(
-                                "{w} × {h} px  ·  {}  ·  Rotated {rot_deg}°",
-                                tex.media.format_label
+                                "{w} × {h} px  ·  {format_label}  ·  Rotated {rot_deg}°"
                             ));
                         }
+                    } else {
+                        ui.label(format_label);
                     }
 
                     let folder_pos = self
                         .folder
-                        .index_of(path)
+                        .index_of(&path)
                         .map(|i| format!("{}/{}", i + 1, self.folder.entries.len()))
                         .unwrap_or_else(|| "—".to_owned());
                     let (hist_idx, hist_len) = self.history.position();
                     ui.label(format!(
                         "Folder: {folder_pos}  ·  History: {hist_idx}/{hist_len}"
                     ));
-                } else {
-                    ui.label("No image loaded");
-                }
 
-                ui.separator();
+                    ui.separator();
 
-                ui.horizontal(|ui| {
-                    if ui.button("Open File… (O)").clicked() {
-                        self.pick_file_dialog();
-                    }
-                    if ui.button("Open Folder…").clicked() {
-                        self.pick_folder_dialog();
-                    }
-                });
-
-                if self.active_path.is_some() {
                     ui.horizontal(|ui| {
-                        if ui.button("Rotate -90° (Shift+R)").clicked() {
-                            self.rotate_active(-1);
+                        if ui.button("Open File… (O)").clicked() {
+                            self.pick_file_dialog();
                         }
-                        if ui.button("Rotate +90° (R)").clicked() {
-                            self.rotate_active(1);
+                        if ui.button("Open Folder…").clicked() {
+                            self.pick_folder_dialog();
                         }
-                        if self.zoom > 1.0 && ui.button("Reset Zoom (0)").clicked() {
-                            self.zoom = 1.0;
-                            self.pan = Vec2::ZERO;
+                        if is_video && ui.button("Launch Video (V)").clicked() {
+                            want_launch_video = true;
+                        }
+                    });
+
+                    if has_texture {
+                        ui.horizontal(|ui| {
+                            if ui.button("Rotate -90° (Shift+R)").clicked() {
+                                self.rotate_active(-1);
+                            }
+                            if ui.button("Rotate +90° (R)").clicked() {
+                                self.rotate_active(1);
+                            }
+                            if !eff_proj.is_360()
+                                && self.zoom > 1.0
+                                && ui.button("Reset Zoom (0)").clicked()
+                            {
+                                self.zoom = 1.0;
+                                self.pan = Vec2::ZERO;
+                            }
+                            if eff_proj.is_360() && ui.button("Reset 360° (0)").clicked() {
+                                self.pano_camera.reset();
+                            }
+                        });
+
+                        let mut chosen = eff_proj;
+                        egui::ComboBox::from_label("Projection (3 / Shift+3)")
+                            .selected_text(chosen.label())
+                            .show_ui(ui, |ui| {
+                                for mode in ProjectionMode::ALL {
+                                    if ui
+                                        .selectable_value(&mut chosen, mode, mode.label())
+                                        .changed()
+                                    {
+                                        selected_projection = Some(chosen);
+                                    }
+                                }
+                            });
+
+                        if eff_proj == ProjectionMode::DualFisheye {
+                            let before = dual_params;
+                            ui.add(
+                                egui::Slider::new(&mut dual_params.fov_deg, 150..=230)
+                                    .text("Lens FOV (°)"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut dual_params.blend_deg, 0..=30)
+                                    .text("Seam Blend (°)"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut dual_params.yaw_offset_deg, -180..=180)
+                                    .text("Yaw Offset (°)"),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut dual_params.swap_lenses, "Swap Left/Right Lenses");
+                                if ui.button("Reset Lens").clicked() {
+                                    dual_params = DualFisheyeParams::default();
+                                }
+                            });
+                            if dual_params != before {
+                                updated_dual_params = Some((path, dual_params));
+                            }
+                        }
+                    }
+                } else {
+                    ui.label("No media loaded");
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Open File… (O)").clicked() {
+                            self.pick_file_dialog();
+                        }
+                        if ui.button("Open Folder…").clicked() {
+                            self.pick_folder_dialog();
                         }
                     });
                 }
@@ -583,6 +1093,39 @@ impl ViewAlphaApp {
                     };
                     settings_changed = true;
                 }
+
+                if ui
+                    .checkbox(
+                        &mut self.state.settings.auto_enter_360,
+                        "Auto-open 360° stills when flipping",
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+
+                if ui
+                    .checkbox(
+                        &mut self.state.settings.include_videos_in_folder,
+                        "Include videos when flipping (10s preview)",
+                    )
+                    .changed()
+                {
+                    include_videos_changed = true;
+                    settings_changed = true;
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label("Video Player:");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.state.settings.external_video_player)
+                            .desired_width(140.0)
+                            .hint_text("vlc"),
+                    );
+                    if resp.changed() {
+                        settings_changed = true;
+                    }
+                });
 
                 egui::ComboBox::from_label("Background Bars")
                     .selected_text(self.state.settings.grey_shade.label())
@@ -639,8 +1182,8 @@ impl ViewAlphaApp {
                 ui.label(
                     RichText::new(
                         "Left/Right Folder  ·  Up/Down History  ·  R/Shift+R Rotate\n\
-                         Wheel Zoom  ·  Drag Pan  ·  0/Dbl-Click Reset\n\
-                         F/F11 Fullscreen  ·  O Open  ·  I/,/Right-Click Overlay",
+                         3 Toggle 360°  ·  V Launch Video  ·  Wheel Zoom/FOV  ·  Drag Pan/Look\n\
+                         0/Dbl-Click Reset  ·  F/F11 Fullscreen  ·  O Open  ·  I/,/Right-Click Overlay",
                     )
                     .small()
                     .color(Color32::LIGHT_GRAY),
@@ -649,14 +1192,27 @@ impl ViewAlphaApp {
 
         self.show_overlay = open;
 
-        if sort_changed && !self.folder.dir.as_os_str().is_empty() {
+        if want_launch_video {
+            self.launch_active_video();
+        }
+        if let Some(proj) = selected_projection {
+            self.set_active_projection(proj);
+        }
+        if let Some((path, dual)) = updated_dual_params {
+            self.state.set_dual_fisheye(&path, dual);
+            self.pano_last_render = None;
+            let _ = self.state.save_default();
+        }
+
+        if (sort_changed || include_videos_changed) && !self.folder.dir.as_os_str().is_empty() {
             let dir = self.folder.dir.clone();
             self.rescan_folder(&dir);
         }
 
         if settings_changed {
             let _ = self.state.save_default();
-            if let Some(active) = self.active_texture.as_mut()
+            if !self.current_projection().is_360()
+                && let Some(active) = self.active_media.as_mut()
                 && active.filter != self.state.settings.scale_filter
             {
                 let rot = active.applied_rotation;
@@ -666,49 +1222,98 @@ impl ViewAlphaApp {
     }
 }
 
+impl ActiveMedia {
+    fn source_for_projection(&mut self) -> Option<&ColorImage> {
+        if self.applied_rotation == 0 {
+            return frame_at(&self.media.content, self.anim_frame_idx);
+        }
+        let need_rebuild = self
+            .rotated_static_cache
+            .as_ref()
+            .is_none_or(|(rot, _)| *rot != self.applied_rotation);
+        if need_rebuild {
+            let base = frame_at(&self.media.content, self.anim_frame_idx)?;
+            self.rotated_static_cache = Some((
+                self.applied_rotation,
+                rotate_color_image(base, self.applied_rotation),
+            ));
+        }
+        self.rotated_static_cache.as_ref().map(|(_, img)| img)
+    }
+}
+
 impl eframe::App for ViewAlphaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.pano_interacting_this_frame = false;
         self.handle_inputs(&ctx);
         self.poll_decoder_and_animations(&ctx);
-        self.sync_window_title(&ctx);
 
         let bg_color = self.state.settings.grey_shade.color32();
         let ppp = ctx.pixels_per_point();
+        let in_360 = self.current_projection().is_360();
 
         egui::CentralPanel::no_frame()
             .frame(Frame::NONE.fill(bg_color))
             .show(ui, |ui| {
                 let canvas = ui.available_rect_before_wrap();
-                self.last_canvas_max_px =
-                    ((canvas.width().max(canvas.height()) * ppp).round() as u32).max(128);
+                let phys_w = ((canvas.width() * ppp).round() as u32).max(128);
+                let phys_h = ((canvas.height() * ppp).round() as u32).max(128);
+                self.last_canvas_size_px = [phys_w, phys_h];
+                self.last_canvas_max_px = phys_w.max(phys_h);
 
                 let response = ui.allocate_rect(canvas, Sense::click_and_drag());
 
-                // Mouse zoom & pan interactions over the image canvas.
-                if self.active_texture.is_some() {
-                    if response.hovered() {
-                        let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
-                        if scroll_y.abs() > 0.01 {
-                            let factor = (1.0 + scroll_y * 0.0025).clamp(0.5, 2.0);
-                            let cursor = ctx
-                                .input(|i| i.pointer.hover_pos())
-                                .unwrap_or_else(|| canvas.center());
-                            let (next_zoom, next_pan) = viewport::zoom_around_cursor(
-                                canvas, self.zoom, self.pan, factor, cursor,
-                            );
-                            self.zoom = next_zoom;
-                            self.pan = next_pan;
+                let has_texture = self
+                    .active_media
+                    .as_ref()
+                    .is_some_and(|m| m.texture.is_some());
+
+                if has_texture {
+                    if in_360 {
+                        if response.hovered() {
+                            let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                            if scroll_y.abs() > 0.01 {
+                                self.pano_camera.zoom_by_scroll(scroll_y);
+                                self.pano_interacting_this_frame = true;
+                            }
                         }
-                    }
 
-                    if response.dragged_by(PointerButton::Primary) && self.zoom > 1.0 {
-                        self.pan += response.drag_delta();
-                    }
+                        if response.dragged_by(PointerButton::Primary) {
+                            let delta = response.drag_delta();
+                            if delta.length_sq() > 0.0 {
+                                self.pano_camera.pan_by_pixels(delta, canvas.height());
+                                self.pano_interacting_this_frame = true;
+                            }
+                        }
 
-                    if response.double_clicked() {
-                        self.zoom = 1.0;
-                        self.pan = Vec2::ZERO;
+                        if response.double_clicked() {
+                            self.pano_camera.reset();
+                        }
+                    } else {
+                        if response.hovered() {
+                            let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                            if scroll_y.abs() > 0.01 {
+                                let factor = (1.0 + scroll_y * 0.0025).clamp(0.5, 2.0);
+                                let cursor = ctx
+                                    .input(|i| i.pointer.hover_pos())
+                                    .unwrap_or_else(|| canvas.center());
+                                let (next_zoom, next_pan) = viewport::zoom_around_cursor(
+                                    canvas, self.zoom, self.pan, factor, cursor,
+                                );
+                                self.zoom = next_zoom;
+                                self.pan = next_pan;
+                            }
+                        }
+
+                        if response.dragged_by(PointerButton::Primary) && self.zoom > 1.0 {
+                            self.pan += response.drag_delta();
+                        }
+
+                        if response.double_clicked() {
+                            self.zoom = 1.0;
+                            self.pan = Vec2::ZERO;
+                        }
                     }
                 }
 
@@ -722,19 +1327,44 @@ impl eframe::App for ViewAlphaApp {
                         ui.close();
                     }
                     ui.separator();
-                    if self.active_path.is_some() {
-                        if ui.button("Rotate 90° CW (R)").clicked() {
-                            self.rotate_active(1);
+                    let menu_info = self
+                        .active_media
+                        .as_ref()
+                        .map(|a| (a.media.is_video, a.texture.is_some()));
+                    if let Some((is_video, menu_has_texture)) = menu_info {
+                        if is_video
+                            && ui.button("Launch Video in External Player (V)").clicked()
+                        {
+                            self.launch_active_video();
                             ui.close();
                         }
-                        if ui.button("Rotate 90° CCW (Shift+R)").clicked() {
-                            self.rotate_active(-1);
-                            ui.close();
-                        }
-                        if self.zoom > 1.0 && ui.button("Reset Zoom (0)").clicked() {
-                            self.zoom = 1.0;
-                            self.pan = Vec2::ZERO;
-                            ui.close();
+                        if menu_has_texture {
+                            let label_360 = if in_360 {
+                                "Switch to 2D View (3)"
+                            } else {
+                                "View in 360° (3)"
+                            };
+                            if ui.button(label_360).clicked() {
+                                self.toggle_360_view();
+                                ui.close();
+                            }
+                            if ui.button("Rotate 90° CW (R)").clicked() {
+                                self.rotate_active(1);
+                                ui.close();
+                            }
+                            if ui.button("Rotate 90° CCW (Shift+R)").clicked() {
+                                self.rotate_active(-1);
+                                ui.close();
+                            }
+                            if !in_360 && self.zoom > 1.0 && ui.button("Reset Zoom (0)").clicked() {
+                                self.zoom = 1.0;
+                                self.pan = Vec2::ZERO;
+                                ui.close();
+                            }
+                            if in_360 && ui.button("Reset 360° View (0)").clicked() {
+                                self.pano_camera.reset();
+                                ui.close();
+                            }
                         }
                         ui.separator();
                     }
@@ -753,35 +1383,45 @@ impl eframe::App for ViewAlphaApp {
                     }
                 });
 
-                if let Some(active) = &self.active_texture {
-                    let [tex_w, tex_h] = active.texture.size();
-                    let img_size = [tex_w as u32, tex_h as u32];
-                    self.pan = viewport::clamp_pan(canvas, img_size, self.zoom, self.pan);
-                    let dest = viewport::display_rect(canvas, img_size, self.zoom, self.pan);
+                self.sync_pano_texture(&ctx);
+                self.sync_window_title(&ctx);
 
-                    let painter = ui.painter().with_clip_rect(canvas);
-                    painter.image(
-                        active.texture.id(),
-                        dest,
-                        egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+                if let Some(active) = &self.active_media {
+                    if let Some(tex) = &active.texture {
+                        let [tex_w, tex_h] = tex.size();
+                        let img_size = [tex_w as u32, tex_h as u32];
+                        let dest = if self.current_projection().is_360() {
+                            viewport::fit_rect(canvas, img_size)
+                        } else {
+                            self.pan = viewport::clamp_pan(canvas, img_size, self.zoom, self.pan);
+                            viewport::display_rect(canvas, img_size, self.zoom, self.pan)
+                        };
+
+                        let painter = ui.painter().with_clip_rect(canvas);
+                        painter.image(
+                            tex.id(),
+                            dest,
+                            egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else if let MediaContent::VideoPreview { note, .. } = &*active.media.content {
+                        let title = active
+                            .path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| active.path.display().to_string());
+                        let subtitle = note
+                            .as_deref()
+                            .unwrap_or("Press V to launch video in external player");
+                        draw_centered_card(
+                            ui,
+                            canvas,
+                            bg_color,
+                            &format!("{title}\n{}\n\n{subtitle}", active.media.format_label),
+                        );
+                    }
                 } else if let Some(err) = &self.error_message {
-                    let text_color = contrasting_text_color(bg_color);
-                    let card_bg = Color32::from_black_alpha(130);
-                    let rect = egui::Rect::from_center_size(
-                        canvas.center(),
-                        egui::vec2((canvas.width() * 0.7).min(520.0), 96.0),
-                    );
-                    ui.painter()
-                        .rect_filled(rect, CornerRadius::same(8), card_bg);
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        err,
-                        egui::FontId::proportional(15.0),
-                        text_color,
-                    );
+                    draw_centered_card(ui, canvas, bg_color, err);
                 } else if let Some(since) = self.loading_since {
                     if since.elapsed() > Duration::from_millis(150) {
                         ui.painter().text(
@@ -799,15 +1439,85 @@ impl eframe::App for ViewAlphaApp {
                     ui.painter().text(
                         canvas.center(),
                         Align2::CENTER_CENTER,
-                        "Drop an image or folder here, or press O to open\n\nLeft/Right Folder  ·  Up/Down History  ·  R Rotate  ·  Right-Click / , Settings",
+                        "Drop media or folder here, or press O to open\n\nLeft/Right Folder  ·  Up/Down History  ·  R Rotate  ·  3 360°  ·  V Video  ·  Right-Click / , Settings",
                         egui::FontId::proportional(15.0),
                         text_color,
                     );
                 }
             });
 
+        self.draw_canvas_pills(&ctx);
+        self.draw_launch_notice(&ctx);
         self.draw_overlay(&ctx);
     }
+}
+
+fn frame_at(content: &MediaContent, idx: usize) -> Option<&ColorImage> {
+    match content {
+        MediaContent::Static(img) => Some(img),
+        MediaContent::Animated { frames } => frames
+            .get(idx.min(frames.len().saturating_sub(1)))
+            .map(|f| &f.image),
+        MediaContent::VideoPreview { thumbnail, .. } => thumbnail.as_ref(),
+    }
+}
+
+fn parent_dir_for_target(target: &Path) -> Option<&Path> {
+    match target.parent() {
+        Some(p) if p.as_os_str().is_empty() => Some(Path::new(".")),
+        other => other,
+    }
+}
+
+fn pano_target_size(canvas_px: [u32; 2], half_res: bool) -> [usize; 2] {
+    let w = canvas_px[0].max(1) as f32;
+    let h = canvas_px[1].max(1) as f32;
+    let (max_w, max_h) = if half_res {
+        (1280.0_f32, 720.0_f32)
+    } else {
+        (2560.0_f32, 1440.0_f32)
+    };
+    let scale = if half_res {
+        0.5_f32.min(max_w / w).min(max_h / h)
+    } else {
+        1.0_f32.min(max_w / w).min(max_h / h)
+    };
+    let out_w = ((w * scale).round() as usize).max(240);
+    let out_h = ((h * scale).round() as usize).max(135);
+    [out_w, out_h]
+}
+
+fn spawn_detached(program: &str, args: &[&str], target: &Path) -> io::Result<()> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn draw_centered_card(ui: &mut egui::Ui, canvas: egui::Rect, bg_color: Color32, text: &str) {
+    let text_color = contrasting_text_color(bg_color);
+    let card_w = (canvas.width() * 0.72).clamp(240.0, 560.0);
+    let card_rect = egui::Rect::from_center_size(canvas.center(), egui::vec2(card_w, 128.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+        ui.centered_and_justified(|ui| {
+            Frame::NONE
+                .fill(Color32::from_black_alpha(150))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(18, 14))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(text).color(text_color).size(15.0)).wrap(),
+                    );
+                });
+        });
+    });
 }
 
 fn contrasting_text_color(bg: Color32) -> Color32 {

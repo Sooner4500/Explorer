@@ -4,6 +4,7 @@ mod app;
 mod folder;
 mod history;
 mod media;
+mod pano;
 mod state;
 mod viewport;
 

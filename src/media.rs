@@ -1,3 +1,5 @@
+use crate::folder::is_supported_video_path;
+use crate::pano::{self, DetectedPano};
 use eframe::egui::{Color32, ColorImage};
 use image::codecs::gif::GifDecoder;
 use image::codecs::png::PngDecoder;
@@ -8,8 +10,9 @@ use jxl_oxide::{EnumColourEncoding, JxlImage, RenderingIntent};
 use resvg::{tiny_skia, usvg};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::Cursor;
+use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -27,31 +30,37 @@ pub struct TimedFrame {
 }
 
 /// Decoded visual media payload.
-/// Designed so Version 2 can extend this enum with a streaming video variant
-/// (`MediaStream` / `Video`) while reusing the same cache, rotation, and viewport renderer.
 #[derive(Debug, Clone)]
 pub enum MediaContent {
     Static(ColorImage),
-    Animated { frames: Vec<TimedFrame> },
+    Animated {
+        frames: Vec<TimedFrame>,
+    },
+    VideoPreview {
+        thumbnail: Option<ColorImage>,
+        note: Option<String>,
+    },
 }
 
 impl MediaContent {
-    pub fn first_frame(&self) -> &ColorImage {
+    pub fn first_frame(&self) -> Option<&ColorImage> {
         match self {
-            Self::Static(img) => img,
-            Self::Animated { frames } => &frames[0].image,
+            Self::Static(img) => Some(img),
+            Self::Animated { frames } => frames.first().map(|f| &f.image),
+            Self::VideoPreview { thumbnail, .. } => thumbnail.as_ref(),
         }
     }
 
     #[cfg(test)]
-    pub fn base_dimensions(&self) -> [usize; 2] {
-        self.first_frame().size
+    pub fn base_dimensions(&self) -> Option<[usize; 2]> {
+        self.first_frame().map(|img| img.size)
     }
 
     pub fn frame_count(&self) -> usize {
         match self {
             Self::Static(_) => 1,
             Self::Animated { frames } => frames.len(),
+            Self::VideoPreview { thumbnail, .. } => usize::from(thumbnail.is_some()),
         }
     }
 
@@ -62,6 +71,9 @@ impl MediaContent {
                 .iter()
                 .map(|f| f.image.pixels.len() * std::mem::size_of::<Color32>())
                 .sum(),
+            Self::VideoPreview { thumbnail, .. } => thumbnail
+                .as_ref()
+                .map_or(0, |img| img.pixels.len() * std::mem::size_of::<Color32>()),
         }
     }
 }
@@ -71,6 +83,8 @@ pub struct DecodedMedia {
     pub content: Arc<MediaContent>,
     pub format_label: String,
     pub svg_render_dim: Option<u32>,
+    pub detected_pano: Option<DetectedPano>,
+    pub is_video: bool,
 }
 
 pub fn rotate_color_image(src: &ColorImage, quarter_turns_cw: u8) -> ColorImage {
@@ -194,6 +208,8 @@ fn decode_svg(
         content: Arc::new(MediaContent::Static(color_image)),
         format_label: "SVG".to_owned(),
         svg_render_dim: Some(pixel_w.max(pixel_h)),
+        detected_pano: None,
+        is_video: false,
     })
 }
 
@@ -229,7 +245,7 @@ fn jxl_framebuffer_to_color_image(fb: &jxl_oxide::FrameBuffer) -> ColorImage {
     ColorImage::from_rgba_unmultiplied([w, h], &rgba)
 }
 
-fn decode_jxl(bytes: &[u8]) -> Result<DecodedMedia, String> {
+fn decode_jxl(bytes: &[u8], path_hint: Option<&Path>) -> Result<DecodedMedia, String> {
     let mut jxl = JxlImage::builder()
         .read(Cursor::new(bytes))
         .map_err(|e| format!("JPEG XL decode error: {e}"))?;
@@ -259,6 +275,8 @@ fn decode_jxl(bytes: &[u8]) -> Result<DecodedMedia, String> {
             content: Arc::new(MediaContent::Animated { frames }),
             format_label: "JPEG XL (Animated)".to_owned(),
             svg_render_dim: None,
+            detected_pano: None,
+            is_video: false,
         });
     }
 
@@ -267,10 +285,13 @@ fn decode_jxl(bytes: &[u8]) -> Result<DecodedMedia, String> {
         .map_err(|e| format!("JPEG XL render error: {e}"))?;
     let fb = render.image_all_channels();
     let image = jxl_framebuffer_to_color_image(&fb);
+    let detected_pano = pano::detect_pano(bytes, path_hint, &image);
     Ok(DecodedMedia {
         content: Arc::new(MediaContent::Static(image)),
         format_label: "JPEG XL".to_owned(),
         svg_render_dim: None,
+        detected_pano,
+        is_video: false,
     })
 }
 
@@ -348,7 +369,7 @@ pub fn decode_bytes(
         return decode_svg(bytes, path_hint, svg_max_dim);
     }
     if is_jxl_payload(bytes, path_hint) {
-        return decode_jxl(bytes);
+        return decode_jxl(bytes, path_hint);
     }
 
     let guessed_format = image::guess_format(bytes)
@@ -366,12 +387,17 @@ pub fn decode_bytes(
                         content: Arc::new(MediaContent::Animated { frames }),
                         format_label: format_display_name(ImageFormat::Gif, true),
                         svg_render_dim: None,
+                        detected_pano: None,
+                        is_video: false,
                     });
                 } else if let Some(first) = frames.into_iter().next() {
+                    let detected_pano = pano::detect_pano(bytes, path_hint, &first.image);
                     return Ok(DecodedMedia {
                         content: Arc::new(MediaContent::Static(first.image)),
                         format_label: format_display_name(ImageFormat::Gif, false),
                         svg_render_dim: None,
+                        detected_pano,
+                        is_video: false,
                     });
                 }
             }
@@ -391,24 +417,30 @@ pub fn decode_bytes(
                             content: Arc::new(MediaContent::Animated { frames }),
                             format_label: format_display_name(ImageFormat::WebP, true),
                             svg_render_dim: None,
+                            detected_pano: None,
+                            is_video: false,
                         });
                     } else if let Some(first) = frames.into_iter().next() {
+                        let detected_pano = pano::detect_pano(bytes, path_hint, &first.image);
                         return Ok(DecodedMedia {
                             content: Arc::new(MediaContent::Static(first.image)),
                             format_label: format_display_name(ImageFormat::WebP, false),
                             svg_render_dim: None,
+                            detected_pano,
+                            is_video: false,
                         });
                     }
                 } else {
                     let dyn_img = DynamicImage::from_decoder(decoder)
                         .map_err(|e| format!("WebP decode error: {e}"))?;
+                    let color_image = dynamic_image_to_color_image(dyn_img, orientation);
+                    let detected_pano = pano::detect_pano(bytes, path_hint, &color_image);
                     return Ok(DecodedMedia {
-                        content: Arc::new(MediaContent::Static(dynamic_image_to_color_image(
-                            dyn_img,
-                            orientation,
-                        ))),
+                        content: Arc::new(MediaContent::Static(color_image)),
                         format_label: format_display_name(ImageFormat::WebP, false),
                         svg_render_dim: None,
+                        detected_pano,
+                        is_video: false,
                     });
                 }
             }
@@ -431,24 +463,30 @@ pub fn decode_bytes(
                             content: Arc::new(MediaContent::Animated { frames }),
                             format_label: format_display_name(ImageFormat::Png, true),
                             svg_render_dim: None,
+                            detected_pano: None,
+                            is_video: false,
                         });
                     } else if let Some(first) = frames.into_iter().next() {
+                        let detected_pano = pano::detect_pano(bytes, path_hint, &first.image);
                         return Ok(DecodedMedia {
                             content: Arc::new(MediaContent::Static(first.image)),
                             format_label: format_display_name(ImageFormat::Png, false),
                             svg_render_dim: None,
+                            detected_pano,
+                            is_video: false,
                         });
                     }
                 } else {
                     let dyn_img = DynamicImage::from_decoder(decoder)
                         .map_err(|e| format!("PNG decode error: {e}"))?;
+                    let color_image = dynamic_image_to_color_image(dyn_img, orientation);
+                    let detected_pano = pano::detect_pano(bytes, path_hint, &color_image);
                     return Ok(DecodedMedia {
-                        content: Arc::new(MediaContent::Static(dynamic_image_to_color_image(
-                            dyn_img,
-                            orientation,
-                        ))),
+                        content: Arc::new(MediaContent::Static(color_image)),
                         format_label: format_display_name(ImageFormat::Png, false),
                         svg_render_dim: None,
+                        detected_pano,
+                        is_video: false,
                     });
                 }
             }
@@ -478,18 +516,161 @@ pub fn decode_bytes(
     let dyn_img =
         DynamicImage::from_decoder(decoder).map_err(|e| format!("Image decode error: {e}"))?;
     let color_image = dynamic_image_to_color_image(dyn_img, orientation);
-    let label = detected
-        .map(|f| format_display_name(f, false))
-        .unwrap_or_else(|| "Image".to_owned());
+    let is_insp = path_hint
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("insp"));
+    let label = if is_insp {
+        "INSP (JPEG)".to_owned()
+    } else {
+        detected
+            .map(|f| format_display_name(f, false))
+            .unwrap_or_else(|| "Image".to_owned())
+    };
+    let detected_pano = pano::detect_pano(bytes, path_hint, &color_image);
 
     Ok(DecodedMedia {
         content: Arc::new(MediaContent::Static(color_image)),
         format_label: label,
         svg_render_dim: None,
+        detected_pano,
+        is_video: false,
     })
 }
 
+enum FfmpegFrameResult {
+    Frame(Vec<u8>),
+    EmptyOrFailed,
+    NotInstalled,
+}
+
+fn extract_video_frame_png(path: &Path, seek_seconds: &str) -> FfmpegFrameResult {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        seek_seconds,
+        "-i",
+    ])
+    .arg(path)
+    .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    match cmd.output() {
+        Ok(out) => {
+            if out.status.success() && !out.stdout.is_empty() {
+                FfmpegFrameResult::Frame(out.stdout)
+            } else {
+                FfmpegFrameResult::EmptyOrFailed
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => FfmpegFrameResult::NotInstalled,
+        Err(_) => FfmpegFrameResult::EmptyOrFailed,
+    }
+}
+
+pub fn decode_video_preview(path: &Path) -> DecodedMedia {
+    let ext_label = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_else(|| "VIDEO".to_owned());
+
+    let (attempt_label, png_bytes) = match extract_video_frame_png(path, "10") {
+        FfmpegFrameResult::Frame(bytes) => ("10s preview", Some(bytes)),
+        FfmpegFrameResult::EmptyOrFailed => match extract_video_frame_png(path, "0") {
+            FfmpegFrameResult::Frame(bytes) => ("0s preview", Some(bytes)),
+            FfmpegFrameResult::EmptyOrFailed => {
+                return DecodedMedia {
+                    content: Arc::new(MediaContent::VideoPreview {
+                        thumbnail: None,
+                        note: Some(
+                            "Could not extract preview frame — press V to launch video".to_owned(),
+                        ),
+                    }),
+                    format_label: format!("{ext_label} Video"),
+                    svg_render_dim: None,
+                    detected_pano: None,
+                    is_video: true,
+                };
+            }
+            FfmpegFrameResult::NotInstalled => {
+                return DecodedMedia {
+                    content: Arc::new(MediaContent::VideoPreview {
+                        thumbnail: None,
+                        note: Some(
+                            "Install ffmpeg to preview video stills — press V to launch video"
+                                .to_owned(),
+                        ),
+                    }),
+                    format_label: format!("{ext_label} Video"),
+                    svg_render_dim: None,
+                    detected_pano: None,
+                    is_video: true,
+                };
+            }
+        },
+        FfmpegFrameResult::NotInstalled => {
+            return DecodedMedia {
+                content: Arc::new(MediaContent::VideoPreview {
+                    thumbnail: None,
+                    note: Some(
+                        "Install ffmpeg to preview video stills — press V to launch video"
+                            .to_owned(),
+                    ),
+                }),
+                format_label: format!("{ext_label} Video"),
+                svg_render_dim: None,
+                detected_pano: None,
+                is_video: true,
+            };
+        }
+    };
+
+    if let Some(bytes) = png_bytes
+        && let Ok(decoded) = decode_bytes(&bytes, None, 1024)
+        && let Some(frame) = decoded.content.first_frame().cloned()
+    {
+        let detected_pano = pano::detect_pano(&[], None, &frame);
+        return DecodedMedia {
+            content: Arc::new(MediaContent::VideoPreview {
+                thumbnail: Some(frame),
+                note: None,
+            }),
+            format_label: format!("{ext_label} Video ({attempt_label})"),
+            svg_render_dim: None,
+            detected_pano,
+            is_video: true,
+        };
+    }
+
+    DecodedMedia {
+        content: Arc::new(MediaContent::VideoPreview {
+            thumbnail: None,
+            note: Some("Could not decode preview frame — press V to launch video".to_owned()),
+        }),
+        format_label: format!("{ext_label} Video"),
+        svg_render_dim: None,
+        detected_pano: None,
+        is_video: true,
+    }
+}
+
 pub fn decode_file(path: &Path, svg_max_dim: u32) -> Result<DecodedMedia, String> {
+    if is_supported_video_path(path) {
+        return Ok(decode_video_preview(path));
+    }
     let bytes = fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     decode_bytes(&bytes, Some(path), svg_max_dim)
 }
@@ -682,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_png_jpeg_svg_and_animated_gif() {
+    fn decodes_png_jpeg_insp_svg_and_animated_gif() {
         // PNG
         let mut rgba = RgbaImage::new(4, 2);
         rgba.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
@@ -691,7 +872,7 @@ mod tests {
             .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
             .unwrap();
         let decoded_png = decode_bytes(&png_bytes, Some(Path::new("test.png")), 1024).unwrap();
-        assert_eq!(decoded_png.content.base_dimensions(), [4, 2]);
+        assert_eq!(decoded_png.content.base_dimensions(), Some([4, 2]));
         assert_eq!(decoded_png.format_label, "PNG");
 
         // JPEG
@@ -701,13 +882,26 @@ mod tests {
             .write_to(&mut Cursor::new(&mut jpg_bytes), ImageFormat::Jpeg)
             .unwrap();
         let decoded_jpg = decode_bytes(&jpg_bytes, Some(Path::new("test.jpg")), 1024).unwrap();
-        assert_eq!(decoded_jpg.content.base_dimensions(), [4, 2]);
+        assert_eq!(decoded_jpg.content.base_dimensions(), Some([4, 2]));
         assert_eq!(decoded_jpg.format_label, "JPEG");
+
+        // .insp (JPEG payload + trailing Insta360 binary trailer)
+        let mut insp_bytes = jpg_bytes;
+        insp_bytes.extend_from_slice(b"8db42d694ccc418790edff439fe026bf");
+        let decoded_insp = decode_bytes(&insp_bytes, Some(Path::new("raw.insp")), 1024).unwrap();
+        assert_eq!(decoded_insp.format_label, "INSP (JPEG)");
+        assert_eq!(
+            decoded_insp.detected_pano,
+            Some(DetectedPano {
+                kind: pano::PanoKind::DualFisheye,
+                confident: true,
+            })
+        );
 
         // SVG
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="red"/></svg>"#;
         let decoded_svg = decode_bytes(svg, Some(Path::new("icon.svg")), 800).unwrap();
-        assert_eq!(decoded_svg.content.base_dimensions(), [800, 400]);
+        assert_eq!(decoded_svg.content.base_dimensions(), Some([800, 400]));
         assert_eq!(decoded_svg.format_label, "SVG");
 
         // Animated GIF (2 frames)
@@ -746,7 +940,16 @@ mod tests {
         ];
         let decoded = decode_bytes(jxl_bytes, Some(Path::new("sample.jxl")), 1024).unwrap();
         assert_eq!(decoded.format_label, "JPEG XL");
-        assert!(decoded.content.base_dimensions()[0] > 0);
-        assert!(decoded.content.base_dimensions()[1] > 0);
+        let dims = decoded.content.base_dimensions().unwrap();
+        assert!(dims[0] > 0);
+        assert!(dims[1] > 0);
+    }
+
+    #[test]
+    fn video_decode_falls_back_gracefully_without_crashing() {
+        let decoded = decode_file(Path::new("/tmp/nonexistent_video_sample.mp4"), 1024).unwrap();
+        assert!(decoded.is_video);
+        assert_eq!(decoded.format_label, "MP4 Video");
+        assert!(decoded.content.first_frame().is_none());
     }
 }
