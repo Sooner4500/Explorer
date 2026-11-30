@@ -61,6 +61,7 @@ pub struct ViewAlphaApp {
     pano_last_interaction: Instant,
     pano_interacting_this_frame: bool,
     launch_notice: Option<(String, Instant)>,
+    startup_maximize_passes_left: u8,
     is_fullscreen: bool,
     show_overlay: bool,
     last_title: String,
@@ -76,6 +77,7 @@ impl ViewAlphaApp {
     ) -> Self {
         let egui_ctx = cc.egui_ctx.clone();
         let decoder = DecodeManager::new(egui_ctx.clone());
+        let startup_maximize_passes_left = if state.settings.start_maximized { 3 } else { 0 };
         let mut app = Self {
             egui_ctx: egui_ctx.clone(),
             state,
@@ -94,6 +96,7 @@ impl ViewAlphaApp {
             pano_last_interaction: Instant::now(),
             pano_interacting_this_frame: false,
             launch_notice: None,
+            startup_maximize_passes_left,
             is_fullscreen: false,
             show_overlay: false,
             last_title: String::new(),
@@ -1260,10 +1263,34 @@ impl ActiveMedia {
     }
 }
 
+impl ViewAlphaApp {
+    fn ensure_startup_maximized(&mut self, ctx: &egui::Context) {
+        if self.startup_maximize_passes_left == 0 || self.is_fullscreen {
+            return;
+        }
+        self.startup_maximize_passes_left -= 1;
+
+        let already_maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
+        if already_maximized {
+            self.startup_maximize_passes_left = 0;
+            return;
+        }
+
+        // eframe starts the root window hidden until Frame 0 post_rendering() maps it,
+        // so X11 window managers (such as KWin) drop ViewportBuilder::with_maximized(true).
+        // Re-assert Maximized(true) once the window becomes visible.
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+        if self.startup_maximize_passes_left > 0 {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+    }
+}
+
 impl eframe::App for ViewAlphaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pano_interacting_this_frame = false;
+        self.ensure_startup_maximized(&ctx);
         self.handle_inputs(&ctx);
         self.poll_decoder_and_animations(&ctx);
 
