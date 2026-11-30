@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Git tag to build and attach release binaries to (e.g. v0.1.1)"
+        required: true
+        default: "v0.1.1"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: windows-latest
+            target: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package Linux release assets
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist "dist/stage/viewalpha-${RELEASE_TAG}-linux-x86_64/packaging"
+          strip target/release/viewalpha
+          cp target/release/viewalpha dist/viewalpha-linux-x86_64
+          cp target/release/viewalpha "dist/stage/viewalpha-${RELEASE_TAG}-linux-x86_64/viewalpha"
+          cp packaging/viewalpha.desktop "dist/stage/viewalpha-${RELEASE_TAG}-linux-x86_64/packaging/"
+          cp README.md CHANGELOG.md "dist/stage/viewalpha-${RELEASE_TAG}-linux-x86_64/"
+          tar -C dist/stage -czf "dist/viewalpha-${RELEASE_TAG}-linux-x86_64.tar.gz" "viewalpha-${RELEASE_TAG}-linux-x86_64"
+          rm -rf dist/stage
+
+      - name: Package Windows release assets
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "dist/stage/viewalpha-$($env:RELEASE_TAG)-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target\release\viewalpha.exe "dist/viewalpha-windows-x86_64.exe"
+          Copy-Item target\release\viewalpha.exe "$stage/viewalpha.exe"
+          Copy-Item README.md, CHANGELOG.md $stage
+          Compress-Archive -Path $stage -DestinationPath "dist/viewalpha-$($env:RELEASE_TAG)-windows-x86_64.zip" -Force
+          Remove-Item -Recurse -Force dist/stage
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built assets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --title "ViewAlpha ${RELEASE_TAG}" --generate-notes
+          fi
+          gh release upload "$RELEASE_TAG" dist/* --clobber
