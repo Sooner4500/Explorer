@@ -22,6 +22,7 @@ fn main() -> eframe::Result {
             .with_title("ViewAlpha")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([320.0, 240.0])
+            .with_maximized(state.settings.start_maximized)
             .with_drag_and_drop(true),
         ..Default::default()
     };

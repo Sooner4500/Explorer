@@ -167,6 +167,7 @@ pub struct AppSettings {
     pub wrap_behavior: WrapBehavior,
     pub grey_shade: GreyShade,
     pub scale_filter: ScaleFilter,
+    pub start_maximized: bool,
     pub auto_enter_360: bool,
     pub include_videos_in_folder: bool,
     pub external_video_player: String,
@@ -179,6 +180,7 @@ impl Default for AppSettings {
             wrap_behavior: WrapBehavior::default(),
             grey_shade: GreyShade::default(),
             scale_filter: ScaleFilter::default(),
+            start_maximized: true,
             auto_enter_360: false,
             include_videos_in_folder: true,
             external_video_player: "vlc".to_owned(),
@@ -338,6 +340,7 @@ mod tests {
         state.settings.wrap_behavior = WrapBehavior::StopAtEnds;
         state.settings.grey_shade = GreyShade::MidGrey;
         state.settings.scale_filter = ScaleFilter::CrispPixels;
+        state.settings.start_maximized = false;
         state.settings.auto_enter_360 = true;
         state.settings.include_videos_in_folder = false;
         state.settings.external_video_player = "mpv".to_owned();
@@ -358,6 +361,7 @@ mod tests {
 
         let loaded = AppState::load_from_path(&path).unwrap();
         assert_eq!(loaded, state);
+        assert!(!loaded.settings.start_maximized);
         assert_eq!(loaded.rotation_for(&img), 2);
         assert_eq!(
             loaded.projection_override_for(&img),
@@ -365,7 +369,17 @@ mod tests {
         );
         assert_eq!(loaded.dual_fisheye_for(&img).fov_deg, 200);
 
+        // Verify legacy state.json without new fields defaults start_maximized to true
+        let legacy_path = temp_state_file("legacy");
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        fs::write(&legacy_path, br#"{"settings":{"sort_order":"NameAscii"}}"#).unwrap();
+        let legacy_loaded = AppState::load_from_path(&legacy_path).unwrap();
+        assert!(legacy_loaded.settings.start_maximized);
+        assert!(legacy_loaded.settings.include_videos_in_folder);
+        assert_eq!(legacy_loaded.settings.external_video_player, "vlc");
+
         let _ = fs::remove_dir_all(path.parent().unwrap());
+        let _ = fs::remove_dir_all(legacy_path.parent().unwrap());
     }
 
     #[test]

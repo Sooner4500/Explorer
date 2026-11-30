@@ -704,6 +704,7 @@ impl ViewAlphaApp {
             rotate_ccw,
             toggle_fs,
             esc,
+            close_app,
             open_file,
             toggle_overlay,
             reset_view,
@@ -720,8 +721,11 @@ impl ViewAlphaApp {
                 i.key_pressed(Key::ArrowDown),
                 i.key_pressed(Key::R) && !shift && !cmd,
                 i.key_pressed(Key::R) && shift && !cmd,
-                i.key_pressed(Key::F11) || (i.key_pressed(Key::F) && !cmd),
+                i.key_pressed(Key::F11)
+                    || (i.key_pressed(Key::F) && !cmd)
+                    || (i.key_pressed(Key::Enter) && !cmd),
                 i.key_pressed(Key::Escape),
+                i.key_pressed(Key::Backspace) && !cmd,
                 i.key_pressed(Key::O),
                 i.key_pressed(Key::I) || i.key_pressed(Key::Comma) || i.key_pressed(Key::S),
                 i.key_pressed(Key::Num0),
@@ -731,6 +735,10 @@ impl ViewAlphaApp {
             )
         });
 
+        if close_app {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
         if esc {
             if self.show_overlay {
                 self.show_overlay = false;
@@ -1096,6 +1104,16 @@ impl ViewAlphaApp {
 
                 if ui
                     .checkbox(
+                        &mut self.state.settings.start_maximized,
+                        "Start maximized (on launch)",
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+
+                if ui
+                    .checkbox(
                         &mut self.state.settings.auto_enter_360,
                         "Auto-open 360° stills when flipping",
                     )
@@ -1183,7 +1201,7 @@ impl ViewAlphaApp {
                     RichText::new(
                         "Left/Right Folder  ·  Up/Down History  ·  R/Shift+R Rotate\n\
                          3 Toggle 360°  ·  V Launch Video  ·  Wheel Zoom/FOV  ·  Drag Pan/Look\n\
-                         0/Dbl-Click Reset  ·  F/F11 Fullscreen  ·  O Open  ·  I/,/Right-Click Overlay",
+                         0 Reset  ·  Dbl-Click Reset/Close  ·  Backspace Close  ·  Enter/F/F11 Fullscreen",
                     )
                     .small()
                     .color(Color32::LIGHT_GRAY),
@@ -1286,10 +1304,6 @@ impl eframe::App for ViewAlphaApp {
                                 self.pano_interacting_this_frame = true;
                             }
                         }
-
-                        if response.double_clicked() {
-                            self.pano_camera.reset();
-                        }
                     } else {
                         if response.hovered() {
                             let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
@@ -1309,11 +1323,21 @@ impl eframe::App for ViewAlphaApp {
                         if response.dragged_by(PointerButton::Primary) && self.zoom > 1.0 {
                             self.pan += response.drag_delta();
                         }
+                    }
+                }
 
-                        if response.double_clicked() {
-                            self.zoom = 1.0;
-                            self.pan = Vec2::ZERO;
+                if response.double_clicked() {
+                    if has_texture && in_360 {
+                        if self.pano_camera.fov_deg < 74.5 {
+                            self.pano_camera.reset();
+                        } else {
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
+                    } else if has_texture && self.zoom > 1.001 {
+                        self.zoom = 1.0;
+                        self.pan = Vec2::ZERO;
+                    } else {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
                 }
 
@@ -1369,9 +1393,9 @@ impl eframe::App for ViewAlphaApp {
                         ui.separator();
                     }
                     let fs_label = if self.is_fullscreen {
-                        "Exit Fullscreen (F)"
+                        "Exit Fullscreen (Enter / F)"
                     } else {
-                        "Fullscreen (F)"
+                        "Fullscreen (Enter / F)"
                     };
                     if ui.button(fs_label).clicked() {
                         self.toggle_fullscreen(&ctx);
