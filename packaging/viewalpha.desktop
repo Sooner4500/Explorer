@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ViewAlpha
+Comment=Minimalist cross-platform image viewer
+Exec=viewalpha %f
+Terminal=false
+Categories=Graphics;Viewer;
+MimeType=image/png;image/jpeg;image/gif;image/webp;image/bmp;image/tiff;image/x-icon;image/x-tga;image/x-portable-anymap;image/qoi;image/svg+xml;image/jxl;
+StartupNotify=true

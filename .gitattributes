@@ -1,0 +1,21 @@
+# Normalize line endings across Windows, macOS, and Linux
+* text=auto eol=lf
+
+# Windows scripts keep CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary image assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.bmp binary
+*.tiff binary
+*.tif binary
+*.ico binary
+*.jxl binary
+*.exr binary
+*.qoi binary
