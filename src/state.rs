@@ -105,13 +105,87 @@ impl ScaleFilter {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProjectionMode {
+    #[default]
+    Flat2D,
+    Equirectangular,
+    DualFisheye,
+}
+
+impl ProjectionMode {
+    pub const ALL: [Self; 3] = [Self::Flat2D, Self::Equirectangular, Self::DualFisheye];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Flat2D => "2D Flat",
+            Self::Equirectangular => "360° Equirectangular",
+            Self::DualFisheye => "360° Dual-Fisheye",
+        }
+    }
+
+    pub fn is_360(self) -> bool {
+        !matches!(self, Self::Flat2D)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DualFisheyeParams {
+    pub fov_deg: u16,
+    pub blend_deg: u8,
+    pub yaw_offset_deg: i16,
+    pub swap_lenses: bool,
+}
+
+impl Default for DualFisheyeParams {
+    fn default() -> Self {
+        Self {
+            fov_deg: 195,
+            blend_deg: 8,
+            yaw_offset_deg: 0,
+            swap_lenses: false,
+        }
+    }
+}
+
+impl DualFisheyeParams {
+    pub fn clamped(self) -> Self {
+        Self {
+            fov_deg: self.fov_deg.clamp(150, 230),
+            blend_deg: self.blend_deg.clamp(0, 30),
+            yaw_offset_deg: self.yaw_offset_deg.clamp(-180, 180),
+            swap_lenses: self.swap_lenses,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub sort_order: SortOrder,
     pub wrap_behavior: WrapBehavior,
     pub grey_shade: GreyShade,
     pub scale_filter: ScaleFilter,
+    pub start_maximized: bool,
+    pub auto_enter_360: bool,
+    pub include_videos_in_folder: bool,
+    pub external_video_player: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            sort_order: SortOrder::default(),
+            wrap_behavior: WrapBehavior::default(),
+            grey_shade: GreyShade::default(),
+            scale_filter: ScaleFilter::default(),
+            start_maximized: true,
+            auto_enter_360: false,
+            include_videos_in_folder: true,
+            external_video_player: "vlc".to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -121,6 +195,10 @@ pub struct AppState {
     /// Non-destructive manual clockwise 90-degree rotation count (`1..=3`),
     /// keyed by canonicalized file path string.
     pub manual_rotations: HashMap<String, u8>,
+    /// Optional per-file 360° projection overrides, keyed by canonicalized file path.
+    pub projection_overrides: HashMap<String, ProjectionMode>,
+    /// Optional per-file dual-fisheye lens calibration overrides.
+    pub dual_fisheye_params: HashMap<String, DualFisheyeParams>,
 }
 
 impl AppState {
@@ -143,6 +221,13 @@ impl AppState {
             *turns %= 4;
             *turns != 0
         });
+        parsed.dual_fisheye_params.retain(|_, params| {
+            *params = params.clamped();
+            *params != DualFisheyeParams::default()
+        });
+        if parsed.settings.external_video_player.trim().is_empty() {
+            parsed.settings.external_video_player = "vlc".to_owned();
+        }
         Ok(parsed)
     }
 
@@ -185,6 +270,42 @@ impl AppState {
         }
         next
     }
+
+    pub fn projection_override_for(&self, path: &Path) -> Option<ProjectionMode> {
+        let key = canonical_key(path);
+        self.projection_overrides.get(&key).copied()
+    }
+
+    pub fn set_projection_override(&mut self, path: &Path, mode: Option<ProjectionMode>) {
+        let key = canonical_key(path);
+        match mode {
+            Some(m) => {
+                self.projection_overrides.insert(key, m);
+            }
+            None => {
+                self.projection_overrides.remove(&key);
+            }
+        }
+    }
+
+    pub fn dual_fisheye_for(&self, path: &Path) -> DualFisheyeParams {
+        let key = canonical_key(path);
+        self.dual_fisheye_params
+            .get(&key)
+            .copied()
+            .map(DualFisheyeParams::clamped)
+            .unwrap_or_default()
+    }
+
+    pub fn set_dual_fisheye(&mut self, path: &Path, params: DualFisheyeParams) {
+        let key = canonical_key(path);
+        let clamped = params.clamped();
+        if clamped == DualFisheyeParams::default() {
+            self.dual_fisheye_params.remove(&key);
+        } else {
+            self.dual_fisheye_params.insert(key, clamped);
+        }
+    }
 }
 
 pub fn canonical_key(path: &Path) -> String {
@@ -219,20 +340,50 @@ mod tests {
         state.settings.wrap_behavior = WrapBehavior::StopAtEnds;
         state.settings.grey_shade = GreyShade::MidGrey;
         state.settings.scale_filter = ScaleFilter::CrispPixels;
+        state.settings.start_maximized = false;
+        state.settings.auto_enter_360 = true;
+        state.settings.include_videos_in_folder = false;
+        state.settings.external_video_player = "mpv".to_owned();
 
         assert_eq!(state.rotate_by(&img, 1), 1);
         assert_eq!(state.rotate_by(&img, 1), 2);
+        state.set_projection_override(&img, Some(ProjectionMode::DualFisheye));
+        state.set_dual_fisheye(
+            &img,
+            DualFisheyeParams {
+                fov_deg: 200,
+                blend_deg: 10,
+                yaw_offset_deg: -15,
+                swap_lenses: true,
+            },
+        );
         state.save_to_path(&path).unwrap();
 
         let loaded = AppState::load_from_path(&path).unwrap();
         assert_eq!(loaded, state);
+        assert!(!loaded.settings.start_maximized);
         assert_eq!(loaded.rotation_for(&img), 2);
+        assert_eq!(
+            loaded.projection_override_for(&img),
+            Some(ProjectionMode::DualFisheye)
+        );
+        assert_eq!(loaded.dual_fisheye_for(&img).fov_deg, 200);
+
+        // Verify legacy state.json without new fields defaults start_maximized to true
+        let legacy_path = temp_state_file("legacy");
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        fs::write(&legacy_path, br#"{"settings":{"sort_order":"NameAscii"}}"#).unwrap();
+        let legacy_loaded = AppState::load_from_path(&legacy_path).unwrap();
+        assert!(legacy_loaded.settings.start_maximized);
+        assert!(legacy_loaded.settings.include_videos_in_folder);
+        assert_eq!(legacy_loaded.settings.external_video_player, "vlc");
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+        let _ = fs::remove_dir_all(legacy_path.parent().unwrap());
     }
 
     #[test]
-    fn rotating_back_to_zero_removes_entry() {
+    fn rotating_back_to_zero_and_default_fisheye_prunes_entries() {
         let mut state = AppState::default();
         let img = PathBuf::from("/tmp/nonexistent_sample_12345.png");
         assert_eq!(state.rotate_by(&img, 1), 1);
@@ -240,5 +391,16 @@ mod tests {
         assert_eq!(state.rotate_by(&img, -1), 0);
         assert!(state.manual_rotations.is_empty());
         assert_eq!(state.rotation_for(&img), 0);
+
+        state.set_dual_fisheye(
+            &img,
+            DualFisheyeParams {
+                fov_deg: 210,
+                ..DualFisheyeParams::default()
+            },
+        );
+        assert_eq!(state.dual_fisheye_params.len(), 1);
+        state.set_dual_fisheye(&img, DualFisheyeParams::default());
+        assert!(state.dual_fisheye_params.is_empty());
     }
 }

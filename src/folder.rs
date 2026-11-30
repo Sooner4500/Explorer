@@ -5,31 +5,43 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Media type classification kept explicit so Version 2 video formats can join
-/// folder indexing cleanly alongside still/animated images.
+/// Media type classification for folder indexing and dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
     Image,
-    #[allow(dead_code)]
     Video,
 }
 
 pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "ico", "tga", "pnm", "pbm", "pgm",
-    "ppm", "pam", "qoi", "hdr", "exr", "ff", "dds", "svg", "svgz", "jxl",
+    "png", "jpg", "jpeg", "insp", "gif", "webp", "bmp", "tif", "tiff", "ico", "tga", "pnm", "pbm",
+    "pgm", "ppm", "pam", "qoi", "hdr", "exr", "ff", "dds", "svg", "svgz", "jxl",
+];
+
+pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "mts", "m2ts", "flv", "wmv", "ogv", "3gp",
 ];
 
 pub fn media_kind_for_path(path: &Path) -> Option<MediaKind> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     if SUPPORTED_IMAGE_EXTENSIONS.contains(&ext.as_str()) {
         Some(MediaKind::Image)
+    } else if SUPPORTED_VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+        Some(MediaKind::Video)
     } else {
         None
     }
 }
 
-pub fn is_supported_image_path(path: &Path) -> bool {
-    matches!(media_kind_for_path(path), Some(MediaKind::Image))
+pub fn is_supported_video_path(path: &Path) -> bool {
+    matches!(media_kind_for_path(path), Some(MediaKind::Video))
+}
+
+pub fn is_supported_media_path(path: &Path, include_videos: bool) -> bool {
+    match media_kind_for_path(path) {
+        Some(MediaKind::Image) => true,
+        Some(MediaKind::Video) => include_videos,
+        None => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -46,7 +58,7 @@ impl FolderIndex {
         }
     }
 
-    pub fn scan(dir: &Path, sort_order: SortOrder) -> io::Result<Self> {
+    pub fn scan(dir: &Path, sort_order: SortOrder, include_videos: bool) -> io::Result<Self> {
         let mut items: Vec<(PathBuf, String, SystemTime)> = Vec::new();
         let need_mtime = matches!(
             sort_order,
@@ -58,7 +70,7 @@ impl FolderIndex {
                 continue;
             };
             let path = entry.path();
-            if !path.is_file() || !is_supported_image_path(&path) {
+            if !path.is_file() || !is_supported_media_path(&path, include_videos) {
                 continue;
             }
             let file_name = entry.file_name().to_string_lossy().into_owned();
@@ -149,7 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn natural_sort_orders_numbers_humanly_and_filters_non_images() {
+    fn natural_sort_orders_numbers_humanly_and_filters_media() {
         let dir = temp_folder("natural");
         for name in [
             "img10.png",
@@ -157,26 +169,50 @@ mod tests {
             "img1.png",
             "notes.txt",
             "movie.mp4",
+            "pano.insp",
         ] {
             fs::write(dir.join(name), b"stub").unwrap();
         }
         fs::create_dir_all(dir.join("nested.png")).unwrap();
 
-        let index = FolderIndex::scan(&dir, SortOrder::Natural).unwrap();
-        let names: Vec<_> = index
+        let images_only = FolderIndex::scan(&dir, SortOrder::Natural, false).unwrap();
+        let names: Vec<_> = images_only
             .entries
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, vec!["img1.png", "img2.png", "img10.png"]);
+        assert_eq!(
+            names,
+            vec!["img1.png", "img2.png", "img10.png", "pano.insp"]
+        );
 
-        let ascii = FolderIndex::scan(&dir, SortOrder::NameAscii).unwrap();
+        let with_videos = FolderIndex::scan(&dir, SortOrder::Natural, true).unwrap();
+        let all_names: Vec<_> = with_videos
+            .entries
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            all_names,
+            vec![
+                "img1.png",
+                "img2.png",
+                "img10.png",
+                "movie.mp4",
+                "pano.insp"
+            ]
+        );
+
+        let ascii = FolderIndex::scan(&dir, SortOrder::NameAscii, false).unwrap();
         let ascii_names: Vec<_> = ascii
             .entries
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(ascii_names, vec!["img1.png", "img10.png", "img2.png"]);
+        assert_eq!(
+            ascii_names,
+            vec!["img1.png", "img10.png", "img2.png", "pano.insp"]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -188,7 +224,7 @@ mod tests {
         thread::sleep(Duration::from_millis(20));
         fs::write(dir.join("newer.png"), b"b").unwrap();
 
-        let newest = FolderIndex::scan(&dir, SortOrder::ModifiedNewest).unwrap();
+        let newest = FolderIndex::scan(&dir, SortOrder::ModifiedNewest, true).unwrap();
         let newest_names: Vec<_> = newest
             .entries
             .iter()
@@ -196,7 +232,7 @@ mod tests {
             .collect();
         assert_eq!(newest_names, vec!["newer.png", "older.png"]);
 
-        let oldest = FolderIndex::scan(&dir, SortOrder::ModifiedOldest).unwrap();
+        let oldest = FolderIndex::scan(&dir, SortOrder::ModifiedOldest, true).unwrap();
         let oldest_names: Vec<_> = oldest
             .entries
             .iter()
