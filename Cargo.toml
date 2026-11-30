@@ -2,5 +2,32 @@
 name = "explorer"
 version = "0.1.0"
 edition = "2024"
+description = "Minimalist pure-Rust cross-platform image viewer"
+license = "MIT"
 
 [dependencies]
+directories = "6.0"
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = [
+    "bmp",
+    "dds",
+    "exr",
+    "ff",
+    "gif",
+    "hdr",
+    "ico",
+    "jpeg",
+    "png",
+    "pnm",
+    "qoi",
+    "tga",
+    "tiff",
+    "webp",
+] }
+jxl-oxide = { version = "0.12", features = ["moxcms"] }
+kamadak-exif = "0.6"
+natord = "1.0"
+resvg = "0.50"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
