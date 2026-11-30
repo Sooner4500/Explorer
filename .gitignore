@@ -1,1 +1,14 @@
 /target
+**/*.rs.bk
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Editor & IDE files
+*.swp
+*.swo
+*.user
+.vscode/
+.idea/
