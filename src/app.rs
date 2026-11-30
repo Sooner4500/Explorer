@@ -20,7 +20,7 @@ struct ActiveTexture {
     anim_next_at: Instant,
 }
 
-pub struct ExplorerApp {
+pub struct ViewAlphaApp {
     egui_ctx: egui::Context,
     state: AppState,
     folder: FolderIndex,
@@ -38,7 +38,7 @@ pub struct ExplorerApp {
     last_canvas_max_px: u32,
 }
 
-impl ExplorerApp {
+impl ViewAlphaApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         initial_target: Option<PathBuf>,
@@ -223,7 +223,7 @@ impl ExplorerApp {
         let filter = self.state.settings.scale_filter;
         let first_rotated = rotate_color_image(decoded.content.first_frame(), rot);
         let texture = ctx.load_texture(
-            format!("explorer:{}", path.display()),
+            format!("viewalpha:{}", path.display()),
             first_rotated,
             filter.texture_options(),
         );
@@ -258,7 +258,7 @@ impl ExplorerApp {
         };
         let rotated = rotate_color_image(base_frame, rotation);
         active.texture = ctx.load_texture(
-            format!("explorer:{}", active.path.display()),
+            format!("viewalpha:{}", active.path.display()),
             rotated,
             filter.texture_options(),
         );
@@ -362,15 +362,15 @@ impl ExplorerApp {
                     .unwrap_or_else(|| path.display().to_string());
                 if let Some(idx) = self.folder.index_of(path) {
                     format!(
-                        "Explorer — {name} ({}/{})",
+                        "ViewAlpha — {name} ({}/{})",
                         idx + 1,
                         self.folder.entries.len()
                     )
                 } else {
-                    format!("Explorer — {name}")
+                    format!("ViewAlpha — {name}")
                 }
             }
-            None => "Explorer".to_owned(),
+            None => "ViewAlpha".to_owned(),
         };
 
         if title != self.last_title {
@@ -472,7 +472,7 @@ impl ExplorerApp {
         let mut sort_changed = false;
         let mut settings_changed = false;
 
-        egui::Window::new("Explorer Settings & Info")
+        egui::Window::new("ViewAlpha Settings & Info")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -666,7 +666,7 @@ impl ExplorerApp {
     }
 }
 
-impl eframe::App for ExplorerApp {
+impl eframe::App for ViewAlphaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_inputs(&ctx);

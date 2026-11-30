@@ -7,7 +7,7 @@ mod media;
 mod state;
 mod viewport;
 
-use app::ExplorerApp;
+use app::ViewAlphaApp;
 use eframe::egui;
 use state::AppState;
 use std::path::PathBuf;
@@ -18,7 +18,7 @@ fn main() -> eframe::Result {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Explorer")
+            .with_title("ViewAlpha")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([320.0, 240.0])
             .with_drag_and_drop(true),
@@ -26,8 +26,8 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "Explorer",
+        "ViewAlpha",
         native_options,
-        Box::new(move |cc| Ok(Box::new(ExplorerApp::new(cc, initial_target, state)))),
+        Box::new(move |cc| Ok(Box::new(ViewAlphaApp::new(cc, initial_target, state)))),
     )
 }

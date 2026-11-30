@@ -1,4 +1,4 @@
-# Explorer
+# ViewAlpha
 
 A fast, minimalist, cross-platform pure-Rust image viewer built with `eframe` / `egui`.
 
@@ -30,20 +30,20 @@ A fast, minimalist, cross-platform pure-Rust image viewer built with `eframe` / 
 ### Windows (PowerShell)
 
 ```powershell
-git clone https://github.com/Sooner4500/Explorer.git D:\other_projects\ViewerAlpha
-cd D:\other_projects\ViewerAlpha
+git clone https://github.com/Sooner4500/ViewAlpha.git D:\Other_Projects\ViewAlpha
+cd D:\Other_Projects\ViewAlpha
 cargo build --release
-.\target\release\explorer.exe C:\path\to\image.jpg
+.\target\release\viewalpha.exe C:\path\to\image.jpg
 ```
 
-You can also right-click an image in Windows File Explorer → **Open with** → choose `target\release\explorer.exe`.
+You can also right-click an image in Windows File Explorer → **Open with** → choose `target\release\viewalpha.exe`.
 
 ### Linux & macOS
 
 ```bash
-git clone https://github.com/Sooner4500/Explorer.git
-cd Explorer
+git clone https://github.com/Sooner4500/ViewAlpha.git
+cd ViewAlpha
 cargo run --release -- /path/to/image.jpg
 ```
 
-On Linux, you can copy [packaging/explorer.desktop](packaging/explorer.desktop) to `~/.local/share/applications/` (updating `Exec=` to the installed binary path) to register Explorer in your desktop file manager's **Open With** menu.
+On Linux, you can copy [packaging/viewalpha.desktop](packaging/viewalpha.desktop) to `~/.local/share/applications/` (updating `Exec=` to the installed binary path) to register ViewAlpha in your desktop file manager's **Open With** menu.

@@ -143,7 +143,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("explorer_folder_test_{name}_{nanos}"));
+        let dir = std::env::temp_dir().join(format!("viewalpha_folder_test_{name}_{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

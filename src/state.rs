@@ -125,7 +125,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn default_state_path() -> Option<PathBuf> {
-        ProjectDirs::from("com", "sooner4500", "explorer")
+        ProjectDirs::from("com", "sooner4500", "viewalpha")
             .map(|dirs| dirs.config_dir().join("state.json"))
     }
 
@@ -205,7 +205,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir()
-            .join(format!("explorer_state_test_{name}_{nanos}"))
+            .join(format!("viewalpha_state_test_{name}_{nanos}"))
             .join("state.json")
     }
 

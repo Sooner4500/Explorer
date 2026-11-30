@@ -524,7 +524,7 @@ impl DecodeManager {
         let (res_tx, res_rx) = mpsc::channel::<DecodeResultMsg>();
 
         thread::Builder::new()
-            .name("explorer-decoder".to_owned())
+            .name("viewalpha-decoder".to_owned())
             .spawn(move || {
                 while let Ok(first) = job_rx.recv() {
                     let mut pending = vec![first];
