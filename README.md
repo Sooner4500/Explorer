@@ -2,7 +2,7 @@
 
 A fast, minimalist, cross-platform pure-Rust image viewer built with `eframe` / `egui`.
 
-## Features (v0.1.2)
+## Features (v0.1.3)
 
 - **Pure-canvas minimal UI:** Opens fullscreen by default (configurable in Settings between **Fullscreen**, **Maximized**, and **Normal Window**) with zero permanent toolbars; images scale to fill the window (`contain` / aspect-fit, upscaling small images and downscaling large ones without cropping) against configurable grey bars. Pressing any unbound key briefly shows a shortcut hint toast.
 - **Broad pure-Rust format support:** PNG (including APNG), JPEG, `.insp` (Insta360 dual-fisheye JPEG containers), GIF (animated), WebP (static & animated), BMP, TIFF, ICO, TGA, PNM, QOI, HDR, OpenEXR, Farbfeld, DDS, SVG / SVGZ (`resvg`), and JPEG XL (`.jxl`).
