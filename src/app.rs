@@ -5,7 +5,8 @@ use crate::history::ViewHistory;
 use crate::media::{DecodeManager, DecodedMedia, MediaContent, rotate_color_image};
 use crate::pano::{self, PanoCamera};
 use crate::state::{
-    AppState, DualFisheyeParams, GreyShade, ProjectionMode, ScaleFilter, SortOrder, WrapBehavior,
+    AppState, DualFisheyeParams, GreyShade, ProjectionMode, ScaleFilter, SortOrder,
+    StartupWindowMode, WrapBehavior,
 };
 use crate::viewport;
 use eframe::egui::{
@@ -43,6 +44,12 @@ struct PanoRenderKey {
     is_half_res: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeKind {
+    Info,
+    KeyHint,
+}
+
 pub struct ViewAlphaApp {
     egui_ctx: egui::Context,
     state: AppState,
@@ -60,8 +67,9 @@ pub struct ViewAlphaApp {
     pano_needs_refine: bool,
     pano_last_interaction: Instant,
     pano_interacting_this_frame: bool,
-    launch_notice: Option<(String, Instant)>,
-    startup_maximize_passes_left: u8,
+    toast_notice: Option<(NoticeKind, String, Instant)>,
+    startup_window_passes_left: u8,
+    last_observed_fullscreen: Option<bool>,
     is_fullscreen: bool,
     show_overlay: bool,
     last_title: String,
@@ -77,7 +85,12 @@ impl ViewAlphaApp {
     ) -> Self {
         let egui_ctx = cc.egui_ctx.clone();
         let decoder = DecodeManager::new(egui_ctx.clone());
-        let startup_maximize_passes_left = if state.settings.start_maximized { 3 } else { 0 };
+        let startup_mode = state.settings.startup_window_mode;
+        let startup_window_passes_left = match startup_mode {
+            StartupWindowMode::Normal => 0,
+            StartupWindowMode::Maximized | StartupWindowMode::Fullscreen => 3,
+        };
+        let is_fullscreen = startup_mode == StartupWindowMode::Fullscreen;
         let mut app = Self {
             egui_ctx: egui_ctx.clone(),
             state,
@@ -95,9 +108,10 @@ impl ViewAlphaApp {
             pano_needs_refine: false,
             pano_last_interaction: Instant::now(),
             pano_interacting_this_frame: false,
-            launch_notice: None,
-            startup_maximize_passes_left,
-            is_fullscreen: false,
+            toast_notice: None,
+            startup_window_passes_left,
+            last_observed_fullscreen: None,
+            is_fullscreen,
             show_overlay: false,
             last_title: String::new(),
             last_canvas_max_px: 1600,
@@ -420,7 +434,23 @@ impl ViewAlphaApp {
     }
 
     fn set_launch_notice(&mut self, msg: String) {
-        self.launch_notice = Some((msg, Instant::now()));
+        self.toast_notice = Some((NoticeKind::Info, msg, Instant::now()));
+    }
+
+    fn show_key_hint(&mut self, ctx: &egui::Context) {
+        let msg = if self.is_fullscreen {
+            "ESC / Enter - Exit full screen  ·  Backspace - Close app  ·  / - Settings  ·  ← → View images"
+        } else {
+            "Enter - Full screen  ·  Backspace - Close app  ·  / - Settings  ·  ← → View images"
+        };
+        self.toast_notice = Some((NoticeKind::KeyHint, msg.to_owned(), Instant::now()));
+        ctx.request_repaint();
+    }
+
+    fn clear_key_hint(&mut self) {
+        if matches!(self.toast_notice, Some((NoticeKind::KeyHint, _, _))) {
+            self.toast_notice = None;
+        }
     }
 
     fn install_decoded_media_with_ctx(
@@ -650,9 +680,26 @@ impl ViewAlphaApp {
         }
     }
 
+    fn set_fullscreen(&mut self, ctx: &egui::Context, fullscreen: bool) {
+        self.is_fullscreen = fullscreen;
+        self.startup_window_passes_left = 0;
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(fullscreen));
+    }
+
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
-        self.is_fullscreen = !self.is_fullscreen;
-        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.is_fullscreen));
+        self.set_fullscreen(ctx, !self.is_fullscreen);
+    }
+
+    fn sync_fullscreen_state(&mut self, ctx: &egui::Context) {
+        let observed = ctx.input(|i| i.viewport().fullscreen);
+        if observed != self.last_observed_fullscreen {
+            self.last_observed_fullscreen = observed;
+            if let Some(fs) = observed
+                && self.startup_window_passes_left == 0
+            {
+                self.is_fullscreen = fs;
+            }
+        }
     }
 
     fn sync_window_title(&mut self, ctx: &egui::Context) {
@@ -698,6 +745,7 @@ impl ViewAlphaApp {
             return;
         }
 
+        let esc_active = self.show_overlay || self.is_fullscreen;
         let (
             left,
             right,
@@ -714,9 +762,25 @@ impl ViewAlphaApp {
             toggle_360,
             cycle_360,
             launch_video,
+            unused_key,
         ) = ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
             let shift = i.modifiers.shift;
+            let unused_key = i.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if !modifiers.alt
+                        && !modifiers.ctrl
+                        && !modifiers.command
+                        && !is_bound_plain_key(*key, modifiers.shift, esc_active)
+                )
+            });
             (
                 i.key_pressed(Key::ArrowLeft),
                 i.key_pressed(Key::ArrowRight),
@@ -730,11 +794,17 @@ impl ViewAlphaApp {
                 i.key_pressed(Key::Escape),
                 i.key_pressed(Key::Backspace) && !cmd,
                 i.key_pressed(Key::O),
-                i.key_pressed(Key::I) || i.key_pressed(Key::Comma) || i.key_pressed(Key::S),
+                (i.key_pressed(Key::I)
+                    || i.key_pressed(Key::Comma)
+                    || i.key_pressed(Key::S)
+                    || i.key_pressed(Key::Slash)
+                    || i.key_pressed(Key::Questionmark))
+                    && !cmd,
                 i.key_pressed(Key::Num0),
                 i.key_pressed(Key::Num3) && !shift && !cmd,
                 i.key_pressed(Key::Num3) && shift && !cmd,
                 i.key_pressed(Key::V) && !shift && !cmd,
+                unused_key,
             )
         });
 
@@ -742,44 +812,60 @@ impl ViewAlphaApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
+
+        let mut handled_action = false;
         if esc {
             if self.show_overlay {
                 self.show_overlay = false;
+                handled_action = true;
             } else if self.is_fullscreen {
-                self.toggle_fullscreen(ctx);
+                self.set_fullscreen(ctx, false);
+                handled_action = true;
             }
         }
         if toggle_fs {
             self.toggle_fullscreen(ctx);
+            handled_action = true;
         }
         if toggle_overlay {
             self.show_overlay = !self.show_overlay;
+            handled_action = true;
         }
         if open_file {
             self.pick_file_dialog();
+            handled_action = true;
         }
         if left {
             self.step_folder(-1);
+            handled_action = true;
         } else if right {
             self.step_folder(1);
+            handled_action = true;
         }
         if up {
             self.step_history_back();
+            handled_action = true;
         } else if down {
             self.step_history_forward();
+            handled_action = true;
         }
         if rotate_cw {
             self.rotate_active(1);
+            handled_action = true;
         } else if rotate_ccw {
             self.rotate_active(-1);
+            handled_action = true;
         }
         if toggle_360 {
             self.toggle_360_view();
+            handled_action = true;
         } else if cycle_360 {
             self.cycle_projection_mode();
+            handled_action = true;
         }
         if launch_video {
             self.launch_active_video();
+            handled_action = true;
         }
         if reset_view {
             if self.current_projection().is_360() {
@@ -788,6 +874,13 @@ impl ViewAlphaApp {
                 self.zoom = 1.0;
                 self.pan = Vec2::ZERO;
             }
+            handled_action = true;
+        }
+
+        if handled_action {
+            self.clear_key_hint();
+        } else if unused_key && !self.show_overlay {
+            self.show_key_hint(ctx);
         }
     }
 
@@ -864,20 +957,20 @@ impl ViewAlphaApp {
         }
     }
 
-    fn draw_launch_notice(&mut self, ctx: &egui::Context) {
-        let Some((msg, at)) = self.launch_notice.as_ref() else {
+    fn draw_toast_notice(&mut self, ctx: &egui::Context) {
+        let Some((_, msg, at)) = self.toast_notice.as_ref() else {
             return;
         };
         let elapsed = at.elapsed();
         if elapsed >= Duration::from_secs(4) {
-            self.launch_notice = None;
+            self.toast_notice = None;
             return;
         }
         let remaining = Duration::from_secs(4).saturating_sub(elapsed);
         ctx.request_repaint_after(remaining);
 
         let text = msg.clone();
-        egui::Area::new(egui::Id::unique("viewalpha_launch_notice"))
+        egui::Area::new(egui::Id::unique("viewalpha_toast_notice"))
             .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 16.0))
             .order(Order::Foreground)
             .show(ctx, |ui| {
@@ -1105,15 +1198,22 @@ impl ViewAlphaApp {
                     settings_changed = true;
                 }
 
-                if ui
-                    .checkbox(
-                        &mut self.state.settings.start_maximized,
-                        "Start maximized (on launch)",
-                    )
-                    .changed()
-                {
-                    settings_changed = true;
-                }
+                egui::ComboBox::from_label("Startup Window")
+                    .selected_text(self.state.settings.startup_window_mode.label())
+                    .show_ui(ui, |ui| {
+                        for mode in StartupWindowMode::ALL {
+                            if ui
+                                .selectable_value(
+                                    &mut self.state.settings.startup_window_mode,
+                                    mode,
+                                    mode.label(),
+                                )
+                                .changed()
+                            {
+                                settings_changed = true;
+                            }
+                        }
+                    });
 
                 if ui
                     .checkbox(
@@ -1202,9 +1302,9 @@ impl ViewAlphaApp {
                 ui.separator();
                 ui.label(
                     RichText::new(
-                        "Left/Right Folder  ·  Up/Down History  ·  R/Shift+R Rotate\n\
+                        "Left/Right Folder  ·  Up/Down History  ·  R/Shift+R Rotate  ·  / Settings\n\
                          3 Toggle 360°  ·  V Launch Video  ·  Wheel Zoom/FOV  ·  Drag Pan/Look\n\
-                         0 Reset  ·  Dbl-Click Reset/Close  ·  Backspace Close  ·  Enter/F/F11 Fullscreen",
+                         0 Reset  ·  Dbl-Click Reset/Close  ·  Backspace Close  ·  Enter/Esc Fullscreen",
                     )
                     .small()
                     .color(Color32::LIGHT_GRAY),
@@ -1264,24 +1364,39 @@ impl ActiveMedia {
 }
 
 impl ViewAlphaApp {
-    fn ensure_startup_maximized(&mut self, ctx: &egui::Context) {
-        if self.startup_maximize_passes_left == 0 || self.is_fullscreen {
+    fn ensure_startup_window_mode(&mut self, ctx: &egui::Context) {
+        if self.startup_window_passes_left == 0 {
             return;
         }
-        self.startup_maximize_passes_left -= 1;
-
-        let already_maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
-        if already_maximized {
-            self.startup_maximize_passes_left = 0;
-            return;
-        }
+        self.startup_window_passes_left -= 1;
 
         // eframe starts the root window hidden until Frame 0 post_rendering() maps it,
-        // so X11 window managers (such as KWin) drop ViewportBuilder::with_maximized(true).
-        // Re-assert Maximized(true) once the window becomes visible.
-        ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
-        if self.startup_maximize_passes_left > 0 {
-            ctx.request_repaint_after(Duration::from_millis(60));
+        // so X11 window managers (such as KWin) can drop pre-map Maximized/Fullscreen hints.
+        // Re-assert the configured startup mode once the window becomes visible.
+        match self.state.settings.startup_window_mode {
+            StartupWindowMode::Normal => {
+                self.startup_window_passes_left = 0;
+            }
+            StartupWindowMode::Maximized => {
+                if self.is_fullscreen || ctx.input(|i| i.viewport().maximized).unwrap_or(false) {
+                    self.startup_window_passes_left = 0;
+                    return;
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+                if self.startup_window_passes_left > 0 {
+                    ctx.request_repaint_after(Duration::from_millis(60));
+                }
+            }
+            StartupWindowMode::Fullscreen => {
+                if !self.is_fullscreen || ctx.input(|i| i.viewport().fullscreen).unwrap_or(false) {
+                    self.startup_window_passes_left = 0;
+                    return;
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                if self.startup_window_passes_left > 0 {
+                    ctx.request_repaint_after(Duration::from_millis(60));
+                }
+            }
         }
     }
 }
@@ -1290,7 +1405,8 @@ impl eframe::App for ViewAlphaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pano_interacting_this_frame = false;
-        self.ensure_startup_maximized(&ctx);
+        self.sync_fullscreen_state(&ctx);
+        self.ensure_startup_window_mode(&ctx);
         self.handle_inputs(&ctx);
         self.poll_decoder_and_animations(&ctx);
 
@@ -1420,7 +1536,7 @@ impl eframe::App for ViewAlphaApp {
                         ui.separator();
                     }
                     let fs_label = if self.is_fullscreen {
-                        "Exit Fullscreen (Enter / F)"
+                        "Exit Fullscreen (Esc / Enter)"
                     } else {
                         "Fullscreen (Enter / F)"
                     };
@@ -1428,7 +1544,7 @@ impl eframe::App for ViewAlphaApp {
                         self.toggle_fullscreen(&ctx);
                         ui.close();
                     }
-                    if ui.button("Settings & Info (,)").clicked() {
+                    if ui.button("Settings & Info (/)").clicked() {
                         self.show_overlay = !self.show_overlay;
                         ui.close();
                     }
@@ -1490,7 +1606,7 @@ impl eframe::App for ViewAlphaApp {
                     ui.painter().text(
                         canvas.center(),
                         Align2::CENTER_CENTER,
-                        "Drop media or folder here, or press O to open\n\nLeft/Right Folder  ·  Up/Down History  ·  R Rotate  ·  3 360°  ·  V Video  ·  Right-Click / , Settings",
+                        "Drop media or folder here, or press O to open\n\nLeft/Right Folder  ·  Up/Down History  ·  R Rotate  ·  3 360°  ·  V Video  ·  / Settings  ·  Esc/Enter Fullscreen",
                         egui::FontId::proportional(15.0),
                         text_color,
                     );
@@ -1498,8 +1614,33 @@ impl eframe::App for ViewAlphaApp {
             });
 
         self.draw_canvas_pills(&ctx);
-        self.draw_launch_notice(&ctx);
+        self.draw_toast_notice(&ctx);
         self.draw_overlay(&ctx);
+    }
+}
+
+fn is_bound_plain_key(key: Key, shift: bool, esc_active: bool) -> bool {
+    match key {
+        Key::ArrowLeft
+        | Key::ArrowRight
+        | Key::ArrowUp
+        | Key::ArrowDown
+        | Key::R
+        | Key::F11
+        | Key::F
+        | Key::Enter
+        | Key::Backspace
+        | Key::O
+        | Key::I
+        | Key::Comma
+        | Key::S
+        | Key::Slash
+        | Key::Questionmark
+        | Key::Num0
+        | Key::Num3 => true,
+        Key::V => !shift,
+        Key::Escape => esc_active,
+        _ => false,
     }
 }
 
@@ -1577,5 +1718,27 @@ fn contrasting_text_color(bg: Color32) -> Color32 {
         Color32::from_rgb(35, 35, 35)
     } else {
         Color32::from_rgb(205, 205, 205)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bound_plain_key_classifies_shortcuts_and_unused_keys() {
+        assert!(is_bound_plain_key(Key::Slash, false, false));
+        assert!(is_bound_plain_key(Key::Questionmark, true, false));
+        assert!(is_bound_plain_key(Key::Enter, false, false));
+        assert!(is_bound_plain_key(Key::Backspace, false, false));
+        assert!(is_bound_plain_key(Key::ArrowLeft, false, false));
+        assert!(is_bound_plain_key(Key::ArrowRight, false, false));
+        assert!(is_bound_plain_key(Key::Escape, false, true));
+        assert!(!is_bound_plain_key(Key::Escape, false, false));
+        assert!(!is_bound_plain_key(Key::Space, false, true));
+        assert!(!is_bound_plain_key(Key::Q, false, true));
+        assert!(!is_bound_plain_key(Key::H, false, false));
+        assert!(is_bound_plain_key(Key::V, false, false));
+        assert!(!is_bound_plain_key(Key::V, true, false));
     }
 }

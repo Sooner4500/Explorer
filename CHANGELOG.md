@@ -10,6 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Planned (v0.2.0)
 - Built-in 2D video playback integration (`MP4`, `MKV`, `WebM`, `MOV`) via unified media pipeline.
 
+## [0.1.3] - 2026-12-01
+
+### Added
+- 3-way **Startup Window** preference (`Fullscreen`, `Maximized`, `Normal Window`), defaulting to `Fullscreen` on fresh installs while preserving legacy `start_maximized` configs.
+- `/` (and `?`) shortcut to toggle the Settings & Info overlay.
+- Top-center shortcut hint toast whenever an unbound key is pressed (`ESC / Enter - Exit full screen · Backspace - Close app · / - Settings · ← → View images`), which auto-dismisses after 4 seconds or on the next valid shortcut.
+
+### Changed
+- Synced fullscreen state with the OS viewport and generalized startup window-mode re-assertion across both `Fullscreen` and `Maximized` so `Esc` and `Enter` exit fullscreen reliably to a normal movable window on Windows and Linux (X11/KWin).
+
 ## [0.1.2] - 2026-11-30
 
 ### Fixed
