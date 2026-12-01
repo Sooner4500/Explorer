@@ -1,3 +1,5 @@
+#[cfg(feature = "video")]
+use crate::folder::is_supported_video_path;
 use crate::folder::{
     FolderIndex, SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS, step_index,
 };
@@ -8,6 +10,13 @@ use crate::state::{
     AppState, DualFisheyeParams, GreyShade, ProjectionMode, ScaleFilter, SortOrder,
     StartupWindowMode, WrapBehavior,
 };
+#[cfg(feature = "video")]
+use crate::video::{
+    AbLoopTransition, PlaybackSnapshot, VideoBackend, ffmpeg_backend::FfmpegVideoBackend,
+    format_timestamp,
+};
+#[cfg(feature = "video")]
+use crate::video_ui::VideoUiState;
 use crate::viewport;
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, Frame, Key, Order, PointerButton, Pos2,
@@ -28,6 +37,14 @@ struct ActiveMedia {
     rotated_static_cache: Option<(u8, ColorImage)>,
     anim_frame_idx: usize,
     anim_next_at: Instant,
+}
+
+#[cfg(feature = "video")]
+struct ActiveVideoSession {
+    path: PathBuf,
+    texture: Option<TextureHandle>,
+    filter: ScaleFilter,
+    snapshot: PlaybackSnapshot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,12 +69,19 @@ enum NoticeKind {
 
 pub struct ViewAlphaApp {
     egui_ctx: egui::Context,
+    enable_builtin_video: bool,
     state: AppState,
     folder: FolderIndex,
     history: ViewHistory,
     decoder: DecodeManager,
     active_path: Option<PathBuf>,
     active_media: Option<ActiveMedia>,
+    #[cfg(feature = "video")]
+    video_backend: Option<Box<dyn VideoBackend>>,
+    #[cfg(feature = "video")]
+    active_video: Option<ActiveVideoSession>,
+    #[cfg(feature = "video")]
+    video_ui: VideoUiState,
     loading_since: Option<Instant>,
     error_message: Option<String>,
     zoom: f32,
@@ -82,6 +106,7 @@ impl ViewAlphaApp {
         cc: &eframe::CreationContext<'_>,
         initial_target: Option<PathBuf>,
         state: AppState,
+        enable_builtin_video: bool,
     ) -> Self {
         let egui_ctx = cc.egui_ctx.clone();
         let decoder = DecodeManager::new(egui_ctx.clone());
@@ -91,14 +116,34 @@ impl ViewAlphaApp {
             StartupWindowMode::Maximized | StartupWindowMode::Fullscreen => 3,
         };
         let is_fullscreen = startup_mode == StartupWindowMode::Fullscreen;
+
+        #[cfg(feature = "video")]
+        let video_backend: Option<Box<dyn VideoBackend>> = if enable_builtin_video {
+            Some(Box::new(FfmpegVideoBackend::new(
+                egui_ctx.clone(),
+                state.settings.video_volume(),
+                state.settings.video_muted,
+                state.settings.video_loop_at_end,
+            )))
+        } else {
+            None
+        };
+
         let mut app = Self {
             egui_ctx: egui_ctx.clone(),
+            enable_builtin_video,
             state,
             folder: FolderIndex::empty(PathBuf::new()),
             history: ViewHistory::default(),
             decoder,
             active_path: None,
             active_media: None,
+            #[cfg(feature = "video")]
+            video_backend,
+            #[cfg(feature = "video")]
+            active_video: None,
+            #[cfg(feature = "video")]
+            video_ui: VideoUiState::default(),
             loading_since: None,
             error_message: None,
             zoom: 1.0,
@@ -169,6 +214,59 @@ impl ViewAlphaApp {
         .unwrap_or_else(|_| FolderIndex::empty(dir.to_path_buf()));
     }
 
+    fn is_builtin_video_active(&self) -> bool {
+        #[cfg(feature = "video")]
+        {
+            self.active_video.is_some()
+        }
+        #[cfg(not(feature = "video"))]
+        {
+            false
+        }
+    }
+
+    fn stop_active_video(&mut self) {
+        #[cfg(feature = "video")]
+        {
+            if let Some(backend) = self.video_backend.as_mut() {
+                backend.close();
+            }
+            self.active_video = None;
+        }
+    }
+
+    #[cfg(feature = "video")]
+    fn try_open_builtin_video(&mut self, path: &Path) -> bool {
+        if !self.enable_builtin_video || !is_supported_video_path(path) {
+            return false;
+        }
+        let Some(backend) = self.video_backend.as_mut() else {
+            return false;
+        };
+        backend.set_volume(self.state.settings.video_volume());
+        backend.set_muted(self.state.settings.video_muted);
+        backend.set_loop_at_end(self.state.settings.video_loop_at_end);
+        match backend.open(path, 0.0) {
+            Ok(()) => {
+                let polled = backend.poll();
+                self.active_video = Some(ActiveVideoSession {
+                    path: path.to_path_buf(),
+                    texture: None,
+                    filter: self.state.settings.scale_filter,
+                    snapshot: polled.snapshot,
+                });
+                self.video_ui.on_video_opened();
+                self.active_media = None;
+                self.loading_since = Some(Instant::now());
+                true
+            }
+            Err(err) => {
+                self.set_launch_notice(err);
+                false
+            }
+        }
+    }
+
     fn open_image_with_current_folder(&mut self, path: PathBuf, record_history: bool) {
         if let Some(parent) = parent_dir_for_target(&path)
             && self.folder.dir != parent
@@ -180,6 +278,7 @@ impl ViewAlphaApp {
             self.history.visit(path.clone());
         }
 
+        self.stop_active_video();
         self.active_path = Some(path.clone());
         self.error_message = None;
         self.zoom = 1.0;
@@ -190,6 +289,20 @@ impl ViewAlphaApp {
 
         let neighbors = self.neighbor_paths(&path);
         let svg_dim = self.last_canvas_max_px.max(1600);
+
+        #[cfg(feature = "video")]
+        if self.try_open_builtin_video(&path) {
+            // Still warm image neighbors in background for snappy flipping
+            let image_neighbors: Vec<PathBuf> = neighbors
+                .into_iter()
+                .filter(|p| !is_supported_video_path(p))
+                .collect();
+            if let Some(first_img) = image_neighbors.first() {
+                self.decoder
+                    .request(first_img, &image_neighbors[1..], svg_dim);
+            }
+            return;
+        }
 
         if let Some(cached) = self.decoder.get_cached(&path, svg_dim) {
             self.loading_since = None;
@@ -381,13 +494,26 @@ impl ViewAlphaApp {
     }
 
     fn launch_active_video(&mut self) {
-        let Some(active) = self.active_media.as_ref() else {
+        #[allow(unused_mut)]
+        let mut video_path: Option<PathBuf> = self
+            .active_media
+            .as_ref()
+            .filter(|a| a.media.is_video)
+            .map(|a| a.path.clone());
+
+        #[cfg(feature = "video")]
+        if video_path.is_none()
+            && let Some(session) = self.active_video.as_ref()
+        {
+            video_path = Some(session.path.clone());
+            if let Some(backend) = self.video_backend.as_mut() {
+                backend.set_paused(true);
+            }
+        }
+
+        let Some(path) = video_path else {
             return;
         };
-        if !active.media.is_video {
-            return;
-        }
-        let path = active.path.clone();
         let configured = self.state.settings.external_video_player.trim().to_owned();
         let cmd_str = if configured.is_empty() {
             "vlc".to_owned()
@@ -433,15 +559,176 @@ impl ViewAlphaApp {
         }
     }
 
+    #[cfg(feature = "video")]
+    fn poll_active_video(&mut self, ctx: &egui::Context) {
+        let (Some(backend), Some(session)) =
+            (self.video_backend.as_mut(), self.active_video.as_mut())
+        else {
+            return;
+        };
+        let polled = backend.poll();
+        session.snapshot = polled.snapshot;
+        if let Some(frame) = polled.frame {
+            self.loading_since = None;
+            let filter = self.state.settings.scale_filter;
+            session.filter = filter;
+            if let Some(tex) = session.texture.as_mut() {
+                tex.set(frame, filter.texture_options());
+            } else {
+                session.texture = Some(ctx.load_texture(
+                    format!("viewalpha-video:{}", session.path.display()),
+                    frame,
+                    filter.texture_options(),
+                ));
+            }
+        }
+        if let Some(delay) = polled.next_repaint_in {
+            ctx.request_repaint_after(delay);
+        }
+    }
+
+    #[cfg(feature = "video")]
+    fn toggle_video_pause(&mut self) {
+        let (Some(backend), Some(session)) =
+            (self.video_backend.as_mut(), self.active_video.as_mut())
+        else {
+            return;
+        };
+        let next_paused = !session.snapshot.paused;
+        backend.set_paused(next_paused);
+        session.snapshot.paused = next_paused;
+        self.video_ui
+            .show_brief_readout(if next_paused { "Paused" } else { "Playing" });
+    }
+
+    #[cfg(feature = "video")]
+    fn toggle_video_mute(&mut self) {
+        let (Some(backend), Some(session)) =
+            (self.video_backend.as_mut(), self.active_video.as_mut())
+        else {
+            return;
+        };
+        let next_muted = !session.snapshot.muted;
+        backend.set_muted(next_muted);
+        session.snapshot.muted = next_muted;
+        self.state.settings.video_muted = next_muted;
+        let _ = self.state.save_default();
+        self.video_ui
+            .show_brief_readout(if next_muted { "Muted" } else { "Unmuted" });
+    }
+
+    #[cfg(feature = "video")]
+    fn clear_video_ab_loop(&mut self) {
+        let (Some(backend), Some(session)) =
+            (self.video_backend.as_mut(), self.active_video.as_mut())
+        else {
+            return;
+        };
+        if session.snapshot.ab_loop.clear() {
+            backend.set_ab_loop(session.snapshot.ab_loop);
+            self.video_ui.show_brief_readout("Loop cleared");
+        }
+    }
+
+    #[cfg(feature = "video")]
+    fn trigger_video_ab_hold(&mut self, timestamp: f64) {
+        let (Some(backend), Some(session)) =
+            (self.video_backend.as_mut(), self.active_video.as_mut())
+        else {
+            return;
+        };
+        let duration = session.snapshot.duration;
+        let transition = session.snapshot.ab_loop.press_hold(timestamp, duration);
+        backend.set_ab_loop(session.snapshot.ab_loop);
+        match transition {
+            AbLoopTransition::DroppedA(a) => {
+                self.video_ui
+                    .show_brief_readout(format!("Marker A {}", format_timestamp(a)));
+            }
+            AbLoopTransition::StartedLoop { a, b } => {
+                self.video_ui.show_brief_readout(format!(
+                    "Loop A–B {} – {}",
+                    format_timestamp(a),
+                    format_timestamp(b)
+                ));
+            }
+            AbLoopTransition::Cleared => {
+                self.video_ui.show_brief_readout("Loop cleared");
+            }
+        }
+    }
+
+    #[cfg(feature = "video")]
+    fn apply_video_actions(&mut self, actions: crate::video_ui::VideoActions) {
+        if actions.toggle_pause {
+            self.toggle_video_pause();
+        }
+        if actions.toggle_mute {
+            self.toggle_video_mute();
+        }
+        if let Some(vol) = actions.set_volume
+            && let (Some(backend), Some(session)) =
+                (self.video_backend.as_mut(), self.active_video.as_mut())
+        {
+            let clamped = vol.clamp(0.0, 1.0);
+            backend.set_volume(clamped);
+            session.snapshot.volume = clamped;
+            if session.snapshot.muted && clamped > 0.01 {
+                backend.set_muted(false);
+                session.snapshot.muted = false;
+                self.state.settings.video_muted = false;
+            }
+            let prev_pct = self.state.settings.video_volume_pct;
+            self.state.settings.set_video_volume(clamped);
+            if self.state.settings.video_volume_pct != prev_pct {
+                let _ = self.state.save_default();
+            }
+        }
+        if let Some((pos, scrubbing)) = actions.seek
+            && let (Some(backend), Some(session)) =
+                (self.video_backend.as_mut(), self.active_video.as_mut())
+        {
+            backend.seek(pos, scrubbing);
+            session.snapshot.position = pos;
+        }
+        if actions.reset_speed
+            && let (Some(backend), Some(session)) =
+                (self.video_backend.as_mut(), self.active_video.as_mut())
+        {
+            backend.set_speed(1.0);
+            session.snapshot.speed = 1.0;
+            self.video_ui.show_brief_readout("Speed 1.00x");
+        } else if let Some(speed) = actions.set_speed
+            && let (Some(backend), Some(session)) =
+                (self.video_backend.as_mut(), self.active_video.as_mut())
+        {
+            backend.set_speed(speed);
+            session.snapshot.speed = speed;
+        }
+        if let Some(ts) = actions.ab_hold_at {
+            self.trigger_video_ab_hold(ts);
+        }
+    }
+
     fn set_launch_notice(&mut self, msg: String) {
         self.toast_notice = Some((NoticeKind::Info, msg, Instant::now()));
     }
 
     fn show_key_hint(&mut self, ctx: &egui::Context) {
-        let msg = if self.is_fullscreen {
-            "ESC / Enter - Exit full screen  ·  Backspace - Close app  ·  / - Settings  ·  ← → View images"
-        } else {
-            "Enter - Full screen  ·  Backspace - Close app  ·  / - Settings  ·  ← → View images"
+        let video_active = self.is_builtin_video_active();
+        let msg = match (self.is_fullscreen, video_active) {
+            (true, true) => {
+                "Space - Play/Pause  ·  ESC / Enter - Exit full screen  ·  Backspace - Close app  ·  / - Settings  ·  ← → View media"
+            }
+            (false, true) => {
+                "Space - Play/Pause  ·  Enter - Full screen  ·  Backspace - Close app  ·  / - Settings  ·  ← → View media"
+            }
+            (true, false) => {
+                "ESC / Enter - Exit full screen  ·  Backspace - Close app  ·  / - Settings  ·  ← → View images"
+            }
+            (false, false) => {
+                "Enter - Full screen  ·  Backspace - Close app  ·  / - Settings  ·  ← → View images"
+            }
         };
         self.toast_notice = Some((NoticeKind::KeyHint, msg.to_owned(), Instant::now()));
         ctx.request_repaint();
@@ -746,6 +1033,7 @@ impl ViewAlphaApp {
         }
 
         let esc_active = self.show_overlay || self.is_fullscreen;
+        let video_active = self.is_builtin_video_active();
         let (
             left,
             right,
@@ -762,6 +1050,9 @@ impl ViewAlphaApp {
             toggle_360,
             cycle_360,
             launch_video,
+            space_pause,
+            mute_key,
+            clear_loop_key,
             unused_key,
         ) = ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
@@ -778,7 +1069,7 @@ impl ViewAlphaApp {
                     } if !modifiers.alt
                         && !modifiers.ctrl
                         && !modifiers.command
-                        && !is_bound_plain_key(*key, modifiers.shift, esc_active)
+                        && !is_bound_plain_key(*key, modifiers.shift, esc_active, video_active)
                 )
             });
             (
@@ -804,11 +1095,15 @@ impl ViewAlphaApp {
                 i.key_pressed(Key::Num3) && !shift && !cmd,
                 i.key_pressed(Key::Num3) && shift && !cmd,
                 i.key_pressed(Key::V) && !shift && !cmd,
+                video_active && i.key_pressed(Key::Space) && !cmd,
+                video_active && i.key_pressed(Key::M) && !shift && !cmd,
+                video_active && i.key_pressed(Key::L) && !shift && !cmd,
                 unused_key,
             )
         });
 
         if close_app {
+            self.stop_active_video();
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -866,6 +1161,25 @@ impl ViewAlphaApp {
         if launch_video {
             self.launch_active_video();
             handled_action = true;
+        }
+        #[cfg(feature = "video")]
+        {
+            if space_pause {
+                self.toggle_video_pause();
+                handled_action = true;
+            }
+            if mute_key {
+                self.toggle_video_mute();
+                handled_action = true;
+            }
+            if clear_loop_key {
+                self.clear_video_ab_loop();
+                handled_action = true;
+            }
+        }
+        #[cfg(not(feature = "video"))]
+        {
+            let _ = (space_pause, mute_key, clear_loop_key);
         }
         if reset_view {
             if self.current_projection().is_360() {
@@ -1151,16 +1465,72 @@ impl ViewAlphaApp {
                         }
                     }
                 } else {
-                    ui.label("No media loaded");
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui.button("Open File… (O)").clicked() {
-                            self.pick_file_dialog();
-                        }
-                        if ui.button("Open Folder…").clicked() {
-                            self.pick_folder_dialog();
-                        }
+                    #[cfg(feature = "video")]
+                    let active_video_info = self.active_video.as_ref().map(|v| {
+                        (v.path.clone(), v.snapshot.clone())
                     });
+                    #[cfg(not(feature = "video"))]
+                    let active_video_info: Option<(PathBuf, ())> = None;
+
+                    if let Some((path, snap)) = active_video_info {
+                        #[cfg(feature = "video")]
+                        {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            ui.label(RichText::new(name).strong());
+                            ui.label(
+                                RichText::new(path.display().to_string())
+                                    .small()
+                                    .color(Color32::GRAY),
+                            );
+                            ui.label(format!(
+                                "{} × {} px  ·  {} / {}  ·  {:.2}x",
+                                snap.width,
+                                snap.height,
+                                format_timestamp(snap.position),
+                                format_timestamp(snap.duration),
+                                snap.speed
+                            ));
+                            let folder_pos = self
+                                .folder
+                                .index_of(&path)
+                                .map(|i| format!("{}/{}", i + 1, self.folder.entries.len()))
+                                .unwrap_or_else(|| "—".to_owned());
+                            let (hist_idx, hist_len) = self.history.position();
+                            ui.label(format!(
+                                "Folder: {folder_pos}  ·  History: {hist_idx}/{hist_len}"
+                            ));
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                if ui.button("Open File… (O)").clicked() {
+                                    self.pick_file_dialog();
+                                }
+                                if ui.button("Open Folder…").clicked() {
+                                    self.pick_folder_dialog();
+                                }
+                                if ui.button("External Player (V)").clicked() {
+                                    want_launch_video = true;
+                                }
+                            });
+                        }
+                        #[cfg(not(feature = "video"))]
+                        {
+                            let _ = (path, snap);
+                        }
+                    } else {
+                        ui.label("No media loaded");
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button("Open File… (O)").clicked() {
+                                self.pick_file_dialog();
+                            }
+                            if ui.button("Open Folder…").clicked() {
+                                self.pick_folder_dialog();
+                            }
+                        });
+                    }
                 }
 
                 ui.separator();
@@ -1228,11 +1598,30 @@ impl ViewAlphaApp {
                 if ui
                     .checkbox(
                         &mut self.state.settings.include_videos_in_folder,
-                        "Include videos when flipping (10s preview)",
+                        if self.enable_builtin_video {
+                            "Include videos when flipping"
+                        } else {
+                            "Include videos when flipping (10s preview)"
+                        },
                     )
                     .changed()
                 {
                     include_videos_changed = true;
+                    settings_changed = true;
+                }
+
+                #[cfg(feature = "video")]
+                if self.enable_builtin_video
+                    && ui
+                        .checkbox(
+                            &mut self.state.settings.video_loop_at_end,
+                            "Loop videos at end",
+                        )
+                        .changed()
+                {
+                    if let Some(backend) = self.video_backend.as_mut() {
+                        backend.set_loop_at_end(self.state.settings.video_loop_at_end);
+                    }
                     settings_changed = true;
                 }
 
@@ -1300,14 +1689,19 @@ impl ViewAlphaApp {
                     });
 
                 ui.separator();
+                let shortcut_hint = if self.enable_builtin_video {
+                    "Left/Right Folder  ·  Up/Down History  ·  Space/Click Play/Pause  ·  / Settings\n\
+                     M Mute  ·  L Clear A–B  ·  Hold A→B Loop / Mute / 1.0x  ·  V External Player\n\
+                     R Rotate  ·  3 360°  ·  0 Reset  ·  Dbl-Click/Backspace Close  ·  Enter/Esc Fullscreen"
+                } else {
+                    "Left/Right Folder  ·  Up/Down History  ·  R/Shift+R Rotate  ·  / Settings\n\
+                     3 Toggle 360°  ·  V Launch Video  ·  Wheel Zoom/FOV  ·  Drag Pan/Look\n\
+                     0 Reset  ·  Dbl-Click Reset/Close  ·  Backspace Close  ·  Enter/Esc Fullscreen"
+                };
                 ui.label(
-                    RichText::new(
-                        "Left/Right Folder  ·  Up/Down History  ·  R/Shift+R Rotate  ·  / Settings\n\
-                         3 Toggle 360°  ·  V Launch Video  ·  Wheel Zoom/FOV  ·  Drag Pan/Look\n\
-                         0 Reset  ·  Dbl-Click Reset/Close  ·  Backspace Close  ·  Enter/Esc Fullscreen",
-                    )
-                    .small()
-                    .color(Color32::LIGHT_GRAY),
+                    RichText::new(shortcut_hint)
+                        .small()
+                        .color(Color32::LIGHT_GRAY),
                 );
             });
 
@@ -1409,28 +1803,56 @@ impl eframe::App for ViewAlphaApp {
         self.ensure_startup_window_mode(&ctx);
         self.handle_inputs(&ctx);
         self.poll_decoder_and_animations(&ctx);
+        #[cfg(feature = "video")]
+        self.poll_active_video(&ctx);
 
         let bg_color = self.state.settings.grey_shade.color32();
         let ppp = ctx.pixels_per_point();
         let in_360 = self.current_projection().is_360();
+        let mut last_canvas = egui::Rect::NOTHING;
 
         egui::CentralPanel::no_frame()
             .frame(Frame::NONE.fill(bg_color))
             .show(ui, |ui| {
                 let canvas = ui.available_rect_before_wrap();
+                last_canvas = canvas;
                 let phys_w = ((canvas.width() * ppp).round() as u32).max(128);
                 let phys_h = ((canvas.height() * ppp).round() as u32).max(128);
                 self.last_canvas_size_px = [phys_w, phys_h];
                 self.last_canvas_max_px = phys_w.max(phys_h);
 
+                #[allow(unused_mut)]
+                let mut controls_consumed = false;
+                #[cfg(feature = "video")]
+                if let Some(snap) = self.active_video.as_ref().map(|v| v.snapshot.clone()) {
+                    let actions = self.video_ui.handle_pointer(
+                        &ctx,
+                        canvas,
+                        &snap,
+                        self.show_overlay,
+                        self.zoom > 1.001,
+                    );
+                    controls_consumed =
+                        actions.canvas_consumed || self.video_ui.is_interacting_with_controls();
+                    self.apply_video_actions(actions);
+                }
+
                 let response = ui.allocate_rect(canvas, Sense::click_and_drag());
 
-                let has_texture = self
+                #[allow(unused_mut)]
+                let mut has_texture = self
                     .active_media
                     .as_ref()
                     .is_some_and(|m| m.texture.is_some());
+                #[cfg(feature = "video")]
+                if !has_texture {
+                    has_texture = self
+                        .active_video
+                        .as_ref()
+                        .is_some_and(|v| v.texture.is_some());
+                }
 
-                if has_texture {
+                if has_texture && !controls_consumed {
                     if in_360 {
                         if response.hovered() {
                             let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
@@ -1469,17 +1891,19 @@ impl eframe::App for ViewAlphaApp {
                     }
                 }
 
-                if response.double_clicked() {
+                if response.double_clicked() && !controls_consumed {
                     if has_texture && in_360 {
                         if self.pano_camera.fov_deg < 74.5 {
                             self.pano_camera.reset();
                         } else {
+                            self.stop_active_video();
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
                     } else if has_texture && self.zoom > 1.001 {
                         self.zoom = 1.0;
                         self.pan = Vec2::ZERO;
                     } else {
+                        self.stop_active_video();
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
                 }
@@ -1494,6 +1918,57 @@ impl eframe::App for ViewAlphaApp {
                         ui.close();
                     }
                     ui.separator();
+
+                    #[cfg(feature = "video")]
+                    if let Some(snap) = self.active_video.as_ref().map(|v| v.snapshot.clone()) {
+                        let play_label = if snap.paused {
+                            "Play (Space)"
+                        } else {
+                            "Pause (Space)"
+                        };
+                        if ui.button(play_label).clicked() {
+                            self.toggle_video_pause();
+                            ui.close();
+                        }
+                        let mute_label = if snap.muted {
+                            "Unmute (M)"
+                        } else {
+                            "Mute (M)"
+                        };
+                        if ui.button(mute_label).clicked() {
+                            self.toggle_video_mute();
+                            ui.close();
+                        }
+                        if (snap.speed - 1.0).abs() > 0.01
+                            && ui.button("Reset Speed to 1.0x").clicked()
+                        {
+                            if let (Some(backend), Some(session)) =
+                                (self.video_backend.as_mut(), self.active_video.as_mut())
+                            {
+                                backend.set_speed(1.0);
+                                session.snapshot.speed = 1.0;
+                                self.video_ui.show_brief_readout("Speed 1.00x");
+                            }
+                            ui.close();
+                        }
+                        if !matches!(snap.ab_loop, crate::video::AbLoopState::None)
+                            && ui.button("Clear A–B Loop (L)").clicked()
+                        {
+                            self.clear_video_ab_loop();
+                            ui.close();
+                        }
+                        if ui.button("Launch Video in External Player (V)").clicked() {
+                            self.launch_active_video();
+                            ui.close();
+                        }
+                        if self.zoom > 1.0 && ui.button("Reset Zoom (0)").clicked() {
+                            self.zoom = 1.0;
+                            self.pan = Vec2::ZERO;
+                            ui.close();
+                        }
+                        ui.separator();
+                    }
+
                     let menu_info = self
                         .active_media
                         .as_ref()
@@ -1553,7 +2028,41 @@ impl eframe::App for ViewAlphaApp {
                 self.sync_pano_texture(&ctx);
                 self.sync_window_title(&ctx);
 
-                if let Some(active) = &self.active_media {
+                #[allow(unused_mut)]
+                let mut rendered_builtin_video = false;
+                #[cfg(feature = "video")]
+                if let Some(video) = &self.active_video {
+                    rendered_builtin_video = true;
+                    if let Some(tex) = &video.texture {
+                        let [tex_w, tex_h] = tex.size();
+                        let img_size = [tex_w as u32, tex_h as u32];
+                        self.pan = viewport::clamp_pan(canvas, img_size, self.zoom, self.pan);
+                        let dest = viewport::display_rect(canvas, img_size, self.zoom, self.pan);
+                        let painter = ui.painter().with_clip_rect(canvas);
+                        painter.image(
+                            tex.id(),
+                            dest,
+                            egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else if let Some(since) = self.loading_since {
+                        if since.elapsed() > Duration::from_millis(150) {
+                            ui.painter().text(
+                                canvas.center(),
+                                Align2::CENTER_CENTER,
+                                "Loading video…",
+                                egui::FontId::proportional(15.0),
+                                contrasting_text_color(bg_color),
+                            );
+                        } else {
+                            ctx.request_repaint_after(Duration::from_millis(160));
+                        }
+                    }
+                }
+
+                if rendered_builtin_video {
+                    // Rendered above
+                } else if let Some(active) = &self.active_media {
                     if let Some(tex) = &active.texture {
                         let [tex_w, tex_h] = tex.size();
                         let img_size = [tex_w as u32, tex_h as u32];
@@ -1613,13 +2122,22 @@ impl eframe::App for ViewAlphaApp {
                 }
             });
 
+        #[cfg(feature = "video")]
+        if let Some(snap) = self.active_video.as_ref().map(|v| v.snapshot.clone())
+            && last_canvas.is_positive()
+        {
+            self.video_ui.paint(&ctx, last_canvas, &snap);
+        }
+        #[cfg(not(feature = "video"))]
+        let _ = last_canvas;
+
         self.draw_canvas_pills(&ctx);
         self.draw_toast_notice(&ctx);
         self.draw_overlay(&ctx);
     }
 }
 
-fn is_bound_plain_key(key: Key, shift: bool, esc_active: bool) -> bool {
+fn is_bound_plain_key(key: Key, shift: bool, esc_active: bool, video_active: bool) -> bool {
     match key {
         Key::ArrowLeft
         | Key::ArrowRight
@@ -1640,6 +2158,8 @@ fn is_bound_plain_key(key: Key, shift: bool, esc_active: bool) -> bool {
         | Key::Num3 => true,
         Key::V => !shift,
         Key::Escape => esc_active,
+        Key::Space => video_active,
+        Key::M | Key::L => video_active && !shift,
         _ => false,
     }
 }
@@ -1727,18 +2247,22 @@ mod tests {
 
     #[test]
     fn bound_plain_key_classifies_shortcuts_and_unused_keys() {
-        assert!(is_bound_plain_key(Key::Slash, false, false));
-        assert!(is_bound_plain_key(Key::Questionmark, true, false));
-        assert!(is_bound_plain_key(Key::Enter, false, false));
-        assert!(is_bound_plain_key(Key::Backspace, false, false));
-        assert!(is_bound_plain_key(Key::ArrowLeft, false, false));
-        assert!(is_bound_plain_key(Key::ArrowRight, false, false));
-        assert!(is_bound_plain_key(Key::Escape, false, true));
-        assert!(!is_bound_plain_key(Key::Escape, false, false));
-        assert!(!is_bound_plain_key(Key::Space, false, true));
-        assert!(!is_bound_plain_key(Key::Q, false, true));
-        assert!(!is_bound_plain_key(Key::H, false, false));
-        assert!(is_bound_plain_key(Key::V, false, false));
-        assert!(!is_bound_plain_key(Key::V, true, false));
+        assert!(is_bound_plain_key(Key::Slash, false, false, false));
+        assert!(is_bound_plain_key(Key::Questionmark, true, false, false));
+        assert!(is_bound_plain_key(Key::Enter, false, false, false));
+        assert!(is_bound_plain_key(Key::Backspace, false, false, false));
+        assert!(is_bound_plain_key(Key::ArrowLeft, false, false, false));
+        assert!(is_bound_plain_key(Key::ArrowRight, false, false, false));
+        assert!(is_bound_plain_key(Key::Escape, false, true, false));
+        assert!(!is_bound_plain_key(Key::Escape, false, false, false));
+        assert!(!is_bound_plain_key(Key::Space, false, true, false));
+        assert!(is_bound_plain_key(Key::Space, false, true, true));
+        assert!(is_bound_plain_key(Key::M, false, false, true));
+        assert!(is_bound_plain_key(Key::L, false, false, true));
+        assert!(!is_bound_plain_key(Key::M, false, false, false));
+        assert!(!is_bound_plain_key(Key::Q, false, true, true));
+        assert!(!is_bound_plain_key(Key::H, false, false, false));
+        assert!(is_bound_plain_key(Key::V, false, false, false));
+        assert!(!is_bound_plain_key(Key::V, true, false, false));
     }
 }

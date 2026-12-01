@@ -36,8 +36,30 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
+      - name: Determine release variant
+        id: variant
+        shell: bash
+        run: |
+          if [[ "$RELEASE_TAG" == *-alpha* || "$RELEASE_TAG" == *-beta* ]]; then
+            echo "is_video=true" >> "$GITHUB_OUTPUT"
+            echo "bin_name=viewalpha-video" >> "$GITHUB_OUTPUT"
+            echo "cargo_flags=--bin viewalpha-video --features video" >> "$GITHUB_OUTPUT"
+            echo "test_flags=--features video" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_video=false" >> "$GITHUB_OUTPUT"
+            echo "bin_name=viewalpha" >> "$GITHUB_OUTPUT"
+            echo "cargo_flags=--bin viewalpha" >> "$GITHUB_OUTPUT"
+            echo "test_flags=" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install ALSA dev headers (for Linux video audio build)
+        if: matrix.os == 'ubuntu-latest' && steps.variant.outputs.is_video == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2-dev
 
       - name: Install Zig (for glibc 2.28 Linux target)
         if: matrix.os == 'ubuntu-latest'
@@ -51,35 +73,37 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run tests
-        run: cargo test --locked
+        shell: bash
+        run: cargo test --locked ${{ steps.variant.outputs.test_flags }}
 
       - name: Build Linux release binary (glibc 2.28 baseline)
         if: matrix.os == 'ubuntu-latest'
-        run: cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28
+        run: cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28 ${{ steps.variant.outputs.cargo_flags }}
 
       - name: Build Windows release binary
         if: matrix.os == 'windows-latest'
-        run: cargo build --release --locked
+        run: cargo build --release --locked ${{ steps.variant.outputs.cargo_flags }}
 
       - name: Package Linux release assets
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
           set -euo pipefail
-          BIN="target/x86_64-unknown-linux-gnu/release/viewalpha"
+          BIN_NAME="${{ steps.variant.outputs.bin_name }}"
+          BIN="target/x86_64-unknown-linux-gnu/release/${BIN_NAME}"
           echo "GLIBC symbol versions required:"
           objdump -T "$BIN" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu
           if objdump -T "$BIN" | grep -qE 'GLIBC_2\.(29|3[0-9]|4[0-9])'; then
             echo "ERROR: Binary requires GLIBC > 2.28" >&2
             exit 1
           fi
-          mkdir -p dist "dist/stage/viewalpha-${RELEASE_TAG}-linux-x86_64/packaging"
+          mkdir -p dist "dist/stage/${BIN_NAME}-${RELEASE_TAG}-linux-x86_64/packaging"
           strip "$BIN"
-          cp "$BIN" dist/viewalpha-linux-x86_64
-          cp "$BIN" "dist/stage/viewalpha-${RELEASE_TAG}-linux-x86_64/viewalpha"
-          cp packaging/viewalpha.desktop "dist/stage/viewalpha-${RELEASE_TAG}-linux-x86_64/packaging/"
-          cp README.md CHANGELOG.md "dist/stage/viewalpha-${RELEASE_TAG}-linux-x86_64/"
-          tar -C dist/stage -czf "dist/viewalpha-${RELEASE_TAG}-linux-x86_64.tar.gz" "viewalpha-${RELEASE_TAG}-linux-x86_64"
+          cp "$BIN" "dist/${BIN_NAME}-linux-x86_64"
+          cp "$BIN" "dist/stage/${BIN_NAME}-${RELEASE_TAG}-linux-x86_64/${BIN_NAME}"
+          cp packaging/viewalpha.desktop "dist/stage/${BIN_NAME}-${RELEASE_TAG}-linux-x86_64/packaging/"
+          cp README.md CHANGELOG.md "dist/stage/${BIN_NAME}-${RELEASE_TAG}-linux-x86_64/"
+          tar -C dist/stage -czf "dist/${BIN_NAME}-${RELEASE_TAG}-linux-x86_64.tar.gz" "${BIN_NAME}-${RELEASE_TAG}-linux-x86_64"
           rm -rf dist/stage
 
       - name: Package Windows release assets
@@ -87,12 +111,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $stage = "dist/stage/viewalpha-$($env:RELEASE_TAG)-windows-x86_64"
+          $binName = "${{ steps.variant.outputs.bin_name }}"
+          $stage = "dist/stage/$binName-$($env:RELEASE_TAG)-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target\release\viewalpha.exe "dist/viewalpha-windows-x86_64.exe"
-          Copy-Item target\release\viewalpha.exe "$stage/viewalpha.exe"
+          Copy-Item "target\release\$binName.exe" "dist/$binName-windows-x86_64.exe"
+          Copy-Item "target\release\$binName.exe" "$stage/$binName.exe"
           Copy-Item README.md, CHANGELOG.md $stage
-          Compress-Archive -Path $stage -DestinationPath "dist/viewalpha-$($env:RELEASE_TAG)-windows-x86_64.zip" -Force
+          Compress-Archive -Path $stage -DestinationPath "dist/$binName-$($env:RELEASE_TAG)-windows-x86_64.zip" -Force
           Remove-Item -Recurse -Force dist/stage
 
       - name: Upload workflow artifacts
@@ -126,7 +151,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          PRERELEASE_FLAG=""
+          TITLE="ViewAlpha ${RELEASE_TAG}"
+          if [[ "$RELEASE_TAG" == *-alpha* || "$RELEASE_TAG" == *-beta* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+            TITLE="ViewAlpha Video ${RELEASE_TAG} (Experimental)"
+          fi
           if ! gh release view "$RELEASE_TAG" -R "$GH_REPO" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" -R "$GH_REPO" --title "ViewAlpha ${RELEASE_TAG}" --generate-notes
+            gh release create "$RELEASE_TAG" -R "$GH_REPO" --title "$TITLE" $PRERELEASE_FLAG --generate-notes
           fi
           gh release upload "$RELEASE_TAG" dist/* -R "$GH_REPO" --clobber

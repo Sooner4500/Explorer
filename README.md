@@ -57,3 +57,19 @@ cargo run --release -- /path/to/image.jpg
 On Linux:
 - Install optional `ffmpeg` (for ~10s video preview stills while flipping) and `vlc` (or configure another player in Settings; falls back to `xdg-open` if `vlc` is missing).
 - You can copy [packaging/viewalpha.desktop](packaging/viewalpha.desktop) to `~/.local/share/applications/` (updating `Exec=` to the installed binary path) to register ViewAlpha in your desktop file manager's **Open With** menu.
+
+## Experimental Video Variation (`viewalpha-video`)
+
+Built from the `feat/video-player` branch with `--features video` (kept isolated from stable `viewalpha` until battle-tested):
+
+```bash
+cargo run --release --bin viewalpha-video --features video -- /path/to/video.mp4
+```
+
+- Requires `ffmpeg` and `ffprobe` either on `PATH` or placed directly next to the `viewalpha-video` executable (falls back gracefully to external player launch via `V` if absent).
+- **Ultra-thin 3px bottom control strip** (fades smoothly toward black after ~2.5s of inactivity without becoming invisible; brief readout shown during the first ~2.5s of playback and while interacting):
+  - **Left 1/8 (White):** Volume (`0–100%` click/drag); press-and-hold (or `M`) toggles mute while remembering your level.
+  - **Center 3/4 (Red / Dark Grey + 1px black top border):** Timeline scrubbing anywhere in the bottom 10% of the window, with slightly darker 1px dots every minute for visual scale; press-and-hold (~400ms without moving) drops **A**, then **B** to loop **A → B**, and a 3rd hold (or `L`) clears the loop.
+  - **Right 1/8 (Orange → Green → Blue):** Logarithmic playback speed (`0.25x` → `1.0x` green center → `4.0x`); press-and-hold resets to `1.0x`.
+- **Canvas controls:** Single click or `Space` pauses/plays; press-and-hold on the canvas drops A/B at the current timestamp; double-click (unzoomed) or `Backspace` closes ViewAlpha.
+

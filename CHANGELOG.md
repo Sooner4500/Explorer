@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Planned (v0.2.0)
-- Built-in 2D video playback integration (`MP4`, `MKV`, `WebM`, `MOV`) via unified media pipeline.
+### Added (Experimental `viewalpha-video`, `--features video`)
+- Isolated `viewalpha-video` executable behind Cargo feature `video` (`src/lib.rs`, `src/bin/viewalpha_video.rs`), keeping stable `viewalpha` untouched.
+- Built-in 2D video playback powered by `ffmpeg`/`ffprobe` + real-time `cpal` audio behind a platform-independent `VideoBackend` trait (auto-play, configurable EOF loop, pitch-preserving chained `atempo` speed, sideloadable `ffmpeg`/`ffprobe` next to the binary).
+- Ultra-thin 3px bottom control bar (`src/video_ui.rs`) with bottom-10% hit zone: left 1/8 white volume/mute, center 3/4 red/dark-grey timeline with slightly darker per-minute scale dots and press-and-hold A → B looping, right 1/8 orange–green–blue logarithmic speed (`0.25x`–`4.0x`, `1.0x` center snap), auto-fade toward black (never invisible), and brief startup/active readout.
+- Video canvas controls (`Space`/single-click play/pause, `M` mute, `L` clear A–B loop, canvas press-and-hold A → B markers, double-click/Backspace close) and pre-release GitHub Actions support for `v*-alpha*`/`v*-beta*` tags.
+
+### Planned
+- Phase 2 Android variant (native Kotlin + Media3 / ExoPlayer implementing the same 3px bottom bar & touch gestures).
+- 360° video playback integration.
 
 ## [0.1.3] - 2026-12-01
 

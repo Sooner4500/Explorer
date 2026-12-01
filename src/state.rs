@@ -191,6 +191,19 @@ pub struct AppSettings {
     pub auto_enter_360: bool,
     pub include_videos_in_folder: bool,
     pub external_video_player: String,
+    pub video_volume_pct: u8,
+    pub video_muted: bool,
+    pub video_loop_at_end: bool,
+}
+
+impl AppSettings {
+    pub fn video_volume(&self) -> f32 {
+        f32::from(self.video_volume_pct.min(100)) / 100.0
+    }
+
+    pub fn set_video_volume(&mut self, volume: f32) {
+        self.video_volume_pct = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+    }
 }
 
 impl Default for AppSettings {
@@ -204,6 +217,9 @@ impl Default for AppSettings {
             auto_enter_360: false,
             include_videos_in_folder: true,
             external_video_player: "vlc".to_owned(),
+            video_volume_pct: 100,
+            video_muted: false,
+            video_loop_at_end: true,
         }
     }
 }
@@ -220,6 +236,9 @@ struct AppSettingsDe {
     auto_enter_360: bool,
     include_videos_in_folder: bool,
     external_video_player: String,
+    video_volume_pct: u8,
+    video_muted: bool,
+    video_loop_at_end: bool,
 }
 
 impl Default for AppSettingsDe {
@@ -235,6 +254,9 @@ impl Default for AppSettingsDe {
             auto_enter_360: defaults.auto_enter_360,
             include_videos_in_folder: defaults.include_videos_in_folder,
             external_video_player: defaults.external_video_player,
+            video_volume_pct: defaults.video_volume_pct,
+            video_muted: defaults.video_muted,
+            video_loop_at_end: defaults.video_loop_at_end,
         }
     }
 }
@@ -257,6 +279,9 @@ impl From<AppSettingsDe> for AppSettings {
             auto_enter_360: raw.auto_enter_360,
             include_videos_in_folder: raw.include_videos_in_folder,
             external_video_player: raw.external_video_player,
+            video_volume_pct: raw.video_volume_pct.min(100),
+            video_muted: raw.video_muted,
+            video_loop_at_end: raw.video_loop_at_end,
         }
     }
 }
@@ -421,6 +446,9 @@ mod tests {
         state.settings.auto_enter_360 = true;
         state.settings.include_videos_in_folder = false;
         state.settings.external_video_player = "mpv".to_owned();
+        state.settings.set_video_volume(0.65);
+        state.settings.video_muted = true;
+        state.settings.video_loop_at_end = false;
 
         assert_eq!(state.rotate_by(&img, 1), 1);
         assert_eq!(state.rotate_by(&img, 1), 2);
@@ -442,6 +470,9 @@ mod tests {
             loaded.settings.startup_window_mode,
             StartupWindowMode::Normal
         );
+        assert_eq!(loaded.settings.video_volume_pct, 65);
+        assert!(loaded.settings.video_muted);
+        assert!(!loaded.settings.video_loop_at_end);
         assert_eq!(loaded.rotation_for(&img), 2);
         assert_eq!(
             loaded.projection_override_for(&img),
@@ -460,6 +491,9 @@ mod tests {
         );
         assert!(legacy_loaded.settings.include_videos_in_folder);
         assert_eq!(legacy_loaded.settings.external_video_player, "vlc");
+        assert_eq!(legacy_loaded.settings.video_volume_pct, 100);
+        assert!(!legacy_loaded.settings.video_muted);
+        assert!(legacy_loaded.settings.video_loop_at_end);
 
         // Verify legacy start_maximized booleans migrate cleanly
         let legacy_max: AppState =
