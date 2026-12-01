@@ -160,14 +160,34 @@ impl DualFisheyeParams {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StartupWindowMode {
+    Normal,
+    Maximized,
+    #[default]
+    Fullscreen,
+}
+
+impl StartupWindowMode {
+    pub const ALL: [Self; 3] = [Self::Fullscreen, Self::Maximized, Self::Normal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fullscreen => "Fullscreen",
+            Self::Maximized => "Maximized",
+            Self::Normal => "Normal Window",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "AppSettingsDe")]
 pub struct AppSettings {
     pub sort_order: SortOrder,
     pub wrap_behavior: WrapBehavior,
     pub grey_shade: GreyShade,
     pub scale_filter: ScaleFilter,
-    pub start_maximized: bool,
+    pub startup_window_mode: StartupWindowMode,
     pub auto_enter_360: bool,
     pub include_videos_in_folder: bool,
     pub external_video_player: String,
@@ -180,10 +200,63 @@ impl Default for AppSettings {
             wrap_behavior: WrapBehavior::default(),
             grey_shade: GreyShade::default(),
             scale_filter: ScaleFilter::default(),
-            start_maximized: true,
+            startup_window_mode: StartupWindowMode::default(),
             auto_enter_360: false,
             include_videos_in_folder: true,
             external_video_player: "vlc".to_owned(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct AppSettingsDe {
+    sort_order: SortOrder,
+    wrap_behavior: WrapBehavior,
+    grey_shade: GreyShade,
+    scale_filter: ScaleFilter,
+    startup_window_mode: Option<StartupWindowMode>,
+    start_maximized: Option<bool>,
+    auto_enter_360: bool,
+    include_videos_in_folder: bool,
+    external_video_player: String,
+}
+
+impl Default for AppSettingsDe {
+    fn default() -> Self {
+        let defaults = AppSettings::default();
+        Self {
+            sort_order: defaults.sort_order,
+            wrap_behavior: defaults.wrap_behavior,
+            grey_shade: defaults.grey_shade,
+            scale_filter: defaults.scale_filter,
+            startup_window_mode: None,
+            start_maximized: None,
+            auto_enter_360: defaults.auto_enter_360,
+            include_videos_in_folder: defaults.include_videos_in_folder,
+            external_video_player: defaults.external_video_player,
+        }
+    }
+}
+
+impl From<AppSettingsDe> for AppSettings {
+    fn from(raw: AppSettingsDe) -> Self {
+        let startup_window_mode = raw
+            .startup_window_mode
+            .unwrap_or(match raw.start_maximized {
+                Some(true) => StartupWindowMode::Maximized,
+                Some(false) => StartupWindowMode::Normal,
+                None => StartupWindowMode::Fullscreen,
+            });
+        Self {
+            sort_order: raw.sort_order,
+            wrap_behavior: raw.wrap_behavior,
+            grey_shade: raw.grey_shade,
+            scale_filter: raw.scale_filter,
+            startup_window_mode,
+            auto_enter_360: raw.auto_enter_360,
+            include_videos_in_folder: raw.include_videos_in_folder,
+            external_video_player: raw.external_video_player,
         }
     }
 }
@@ -336,11 +409,15 @@ mod tests {
         let img = PathBuf::from("/tmp/example_photo.jpg");
 
         let mut state = AppState::default();
+        assert_eq!(
+            state.settings.startup_window_mode,
+            StartupWindowMode::Fullscreen
+        );
         state.settings.sort_order = SortOrder::ModifiedNewest;
         state.settings.wrap_behavior = WrapBehavior::StopAtEnds;
         state.settings.grey_shade = GreyShade::MidGrey;
         state.settings.scale_filter = ScaleFilter::CrispPixels;
-        state.settings.start_maximized = false;
+        state.settings.startup_window_mode = StartupWindowMode::Normal;
         state.settings.auto_enter_360 = true;
         state.settings.include_videos_in_folder = false;
         state.settings.external_video_player = "mpv".to_owned();
@@ -361,7 +438,10 @@ mod tests {
 
         let loaded = AppState::load_from_path(&path).unwrap();
         assert_eq!(loaded, state);
-        assert!(!loaded.settings.start_maximized);
+        assert_eq!(
+            loaded.settings.startup_window_mode,
+            StartupWindowMode::Normal
+        );
         assert_eq!(loaded.rotation_for(&img), 2);
         assert_eq!(
             loaded.projection_override_for(&img),
@@ -369,14 +449,39 @@ mod tests {
         );
         assert_eq!(loaded.dual_fisheye_for(&img).fov_deg, 200);
 
-        // Verify legacy state.json without new fields defaults start_maximized to true
+        // Verify legacy state.json without startup_window_mode or start_maximized defaults to Fullscreen
         let legacy_path = temp_state_file("legacy");
         fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
         fs::write(&legacy_path, br#"{"settings":{"sort_order":"NameAscii"}}"#).unwrap();
         let legacy_loaded = AppState::load_from_path(&legacy_path).unwrap();
-        assert!(legacy_loaded.settings.start_maximized);
+        assert_eq!(
+            legacy_loaded.settings.startup_window_mode,
+            StartupWindowMode::Fullscreen
+        );
         assert!(legacy_loaded.settings.include_videos_in_folder);
         assert_eq!(legacy_loaded.settings.external_video_player, "vlc");
+
+        // Verify legacy start_maximized booleans migrate cleanly
+        let legacy_max: AppState =
+            serde_json::from_str(r#"{"settings":{"start_maximized":true}}"#).unwrap();
+        assert_eq!(
+            legacy_max.settings.startup_window_mode,
+            StartupWindowMode::Maximized
+        );
+        let legacy_normal: AppState =
+            serde_json::from_str(r#"{"settings":{"start_maximized":false}}"#).unwrap();
+        assert_eq!(
+            legacy_normal.settings.startup_window_mode,
+            StartupWindowMode::Normal
+        );
+        let explicit_override: AppState = serde_json::from_str(
+            r#"{"settings":{"start_maximized":true,"startup_window_mode":"Fullscreen"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_override.settings.startup_window_mode,
+            StartupWindowMode::Fullscreen
+        );
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
         let _ = fs::remove_dir_all(legacy_path.parent().unwrap());
