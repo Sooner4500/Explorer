@@ -80,6 +80,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         env:
           PKG_CONFIG_ALLOW_CROSS: "1"
+          RUSTFLAGS: "-C link-arg=-Wl,--allow-shlib-undefined"
         run: cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28 ${{ steps.variant.outputs.cargo_flags }}
 
       - name: Build Windows release binary
